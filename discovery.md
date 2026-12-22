@@ -1,112 +1,71 @@
 # Dellivery NDR Rescue — Discovery Note
 
-## 1. Problem Statement
+**Placement:** 5 days with Ritu Malhotra, Head of Last-Mile Operations. **Source of truth for shipment state:** the TMS sandbox. This note is the scope we will build and defend.
 
-Dellivery supports approximately 2,000 D2C brands. Around 18% of Cash on Delivery (COD) orders fail on the first delivery attempt. Failed deliveries generate Non-Delivery Reports (NDRs), which can eventually result in Return to Origin (RTO).
+## Users
 
-Each RTO costs approximately ₹150–₹200 in logistics and operational expenses. A significant number of these failures may be preventable if customers are contacted promptly and given a convenient way to resolve delivery issues.
-
-The goal of this pilot is to build an AI-powered NDR Rescue system that automatically contacts customers, understands why delivery failed, collects the required information, and coordinates a re-attempt through the existing Transport Management System (TMS).
-
-## 2. Users
-
-| User | Responsibilities / Needs |
-|---|---|
-| Customer | Understand the failed delivery, communicate the issue, and choose a suitable resolution. |
-| Operations Team | Monitor failed deliveries, track conversations, intervene when necessary, and handle unresolved cases. |
-| Operations Manager | Monitor NDR resolution, re-attempt success, RTO reduction, and overall pilot performance. |
-| Dellivery / Brand Team | Configure brand-specific messaging and monitor delivery recovery performance. |
-
-## 3. Today's Process
-
-The typical NDR handling process involves the following steps:
-
-1. A courier partner attempts delivery but cannot complete it.
-2. The courier partner generates an NDR with a reason, such as customer unavailable, address issue, future delivery request, customer refusal, or COD payment not ready.
-3. The NDR is recorded in the TMS.
-4. The operations team reviews the failed delivery and attempts to contact the customer through manual calls or messages.
-5. The customer communicates the issue and provides updated delivery instructions.
-6. The operations team coordinates with the courier partner and updates the TMS with the appropriate action.
-7. The shipment is scheduled for another delivery attempt or marked for RTO when delivery cannot be recovered.
-
-### Current Challenges
-
-- Manual customer follow-ups consume significant operational time.
-- Customers may not respond to calls or messages.
-- Language differences can make communication difficult.
-- Address corrections and delivery preferences require manual coordination.
-- Delayed follow-ups reduce the chances of successful re-delivery.
-- Operations teams have limited visibility into conversation outcomes and recovery performance.
-
-## 4. Success Metrics
-
-The pilot will measure both operational efficiency and delivery recovery.
-
-| Metric | Definition | Target / Measurement |
+| User | Job today | What they need from the pilot |
 |---|---|---|
-| RTO Rate | Shipments returned to origin divided by shipments reaching the relevant delivery outcome cohort. | Reduce compared with baseline. |
-| Re-attempt Success Rate | Successful deliveries after an NDR re-attempt divided by shipments for which a re-attempt was initiated. | Increase compared with baseline. |
-| NDR Resolution Rate | NDR cases resolved through a confirmed customer decision and corresponding action. | Track percentage of eligible NDRs resolved. |
-| Customer Contact Rate | NDR cases where the customer responds divided by cases contacted. | Track engagement. |
-| Rescue Rate | NDR shipments successfully delivered after intervention divided by eligible NDR shipments contacted. | Maximize recoveries. |
-| Time to Resolution | Time between NDR detection and confirmed resolution. | Minimize average time. |
-| Cost per Rescue | Operational and technology cost divided by successfully rescued shipments. | Track pilot economics. |
+| Customer | Misses a COD delivery and gets a phone call, often too late | Chat in their language, fix the problem, get a clear confirmation |
+| NDR desk (Fatima, ~40 people, Gurugram) | Calls from a spreadsheet | A live list, the thread, and a way to take over |
+| Ops head (Ritu) | Owns RTO rate and brand retention | Contacted, resolved, rescued %, time to resolve, cost per rescue |
+| Brand | Pays ₹150–₹200 per RTO | Fewer returns. No discounts promised in their name |
 
-Baseline values will be collected from available TMS data. Final improvement targets will be established after analysing the pilot results.
+## Today's process
 
-## 5. Pilot Scope
+About 18% of COD orders fail on the first attempt. The courier writes an NDR: customer unreachable, bad address, delivery asked for later, refused, or cash not ready. The desk then calls. They reach about 35%, usually after the courier has already marked the shipment for return. A reached customer may give a new slot, a corrected address (house number, landmark, pincode), or agree to pay online. If they insist they never ordered, the desk marks RTO and does not argue. Abuse is closed politely. One follow-up, then the case sits with the desk. STOP means never message again.
 
-The five-day pilot will include:
+The TMS is polled (50 per page). Its webhook drops events. It allows 30 requests per minute and returns random 500s. A retried reschedule without an idempotency key puts the same shipment on a courier's run twice.
 
-- Integration with the provided mock TMS to fetch NDRs and shipment details.
-- Automated customer conversations through a WhatsApp-style web chat interface.
-- Multilingual communication in English, Hindi, Hinglish, and Tamil.
-- AI-based identification of NDR reasons and customer intent.
-- Reason-specific resolution workflows:
-  - **Customer not reachable:** Ask for a convenient delivery time.
-  - **Address issue:** Collect corrected address, landmark, and pincode; validate the pincode before updating.
-  - **Future delivery requested:** Collect a preferred delivery date and time slot.
-  - **Customer refused:** Understand the reason and proceed with the appropriate resolution or RTO workflow.
-  - **COD not ready:** Offer the option to switch to prepaid.
-- Customer confirmation before executing relevant TMS actions.
-- TMS write-backs for re-attempt, address correction, payment-mode changes, RTO, and opt-out.
-- One reminder for customers who do not respond.
-- STOP handling to record opt-out and prevent further communication.
-- Operations Console with NDR lists, filters, conversation history, shipment timelines, metrics, and human takeover.
-- API resilience through pagination, rate limiting, retries, backoff, and idempotent write-backs.
-- Evaluation using the provided sample conversation dataset.
+North India replies in Hinglish (Roman) or Hindi script. Tamil Nadu replies in Tamil script. Many NDR rows have no preferred language.
 
-## 6. Non-Scope
+## Success metrics
 
-The following are excluded from the five-day pilot:
+Four-week targets from the brief, on pilot brands:
 
-- Building a new logistics or Transport Management System.
-- Real courier partner integrations beyond the provided mock TMS.
-- Actual WhatsApp Business API integration; a WhatsApp-style web chat will be used.
-- Automated outbound voice calls.
-- Refunds, discounts, compensation, or payment collection.
-- Predictive delivery-failure models.
-- Training or fine-tuning a custom language model.
-- Complex multi-level user permissions or authentication.
-- Large-scale production deployment and multi-region infrastructure.
+| Metric | Baseline | Target |
+|---|---|---|
+| RTO rate | 31% | Below 24% |
+| Re-attempt success | Not measured on the desk | Above 70% of re-attempts |
+| Time to resolve | Calls land after the return is marked | Median under 2 hours; first message within 30 minutes of the NDR |
+| Contact rate | ~35% of NDRs reached by phone | Share of NDRs with at least one outbound chat |
+| Rescued % | Not measured | TMS-confirmed recoveries ÷ eligible NDRs. A recovery is a confirmed re-attempt, a confirmed address update, or a confirmed switch to prepaid. RTO and opt-out are not rescues |
+| Cost per rescue | Unknown. Finance pushes back above ₹10 | Gemini token cost ÷ rescued shipments, labelled as model cost only |
 
-## 7. Risks and Mitigation
+The sandbox does not report whether the next attempt was delivered. Re-attempt success above 70% is a week-1 field metric. In the pilot, "rescued" means the TMS accepted the recovery write. We will not show 0% rescued just because delivery confirmation never arrives.
 
-| Risk | Mitigation |
+## Scope
+
+- Poll open NDRs and accept `ndr.created` webhooks. One active conversation per AWB. A later NDR on the same AWB stays closed until ops reopens it.
+- WhatsApp-style web chat. Same engine behind `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`.
+- Five workflows: not reachable, address, future delivery, refused, COD not ready. Reply in English, Hinglish, Hindi script, or Tamil script, matching the customer.
+- Collect a slot (today to +3 days IST, no Sunday, morning / afternoon / evening), or an address with landmark and a pincode the TMS serves, or prepaid. Confirm, then write.
+- Explicit "I never ordered this, cancel it" plus confirmation → RTO. Unsure cases go to ops. Abuse: one polite close, an ops contact, no TMS write. Off-topic: one redirect, then ops. Discount or refund: refuse, then offer re-attempt or return. No money off, no free delivery.
+- Address correction completes with a confirmed `address_update` write only, matching the problem statement and sample address conversations. Do not ask for a slot or write an extra re-attempt.
+- One reminder, 30 minutes after the last outbound message still waiting on the customer, including mid-flow silence. Then ops.
+- STOP calls the TMS opt-out and stops all automation, even if that call fails locally first.
+- Ops console: filters, thread, timeline, takeover and resume, the metrics above (no charts).
+- TMS client: pagination, rate limit, backoff on 500s and 429s, one idempotency key per logical write, reconcile when the response is lost.
+- Brand config that the agent reads: greeting, languages, allowed actions. Eval harness on the 300 samples, plus ₹ per rescue.
+- Do not ask a language question at start when `preferred_language` is missing. Start the workflow immediately, detect the language from the customer's message, and reply in their language.
+
+## Non-scope
+
+Real WhatsApp, SMS, and outbound voice. Payment capture, refunds, discounts, courier allocation, route planning. Staff login and RBAC. A new TMS. Fine-tuning a model. More than one reminder. Automatic reopen of a closed AWB.
+
+## Risks
+
+| Risk | What we will do |
 |---|---|
-| Incorrect AI interpretation of customer intent | Use structured intent extraction, predefined workflows, validation, and confirmation before TMS actions. |
-| Incorrect address or pincode | Validate pincode through the TMS and collect a landmark before submitting address corrections. |
-| TMS downtime or rate limits | Implement bounded retries, exponential backoff, timeouts, and rate limiting. |
-| Duplicate TMS actions | Use stable idempotency keys and maintain an operation history. |
-| TMS succeeds but response is lost | Reconcile shipment state before retrying; never claim success without confirmation. |
-| Customer uses an unsupported language | Ask for clarification or route the case to the operations team. |
-| Customer does not respond | Send one reminder and then mark the case for operations follow-up. |
-| PII exposure | Mask customer phone numbers and other personal information before sending prompts to the LLM or writing application logs. |
-| Incorrect promises by AI | Restrict the agent from promising refunds, discounts, or unsupported delivery guarantees. |
-| Duplicate or stale NDR events | Deduplicate using NDR identifiers and maintain shipment synchronization status. |
+| Double reschedule when a 500 hides a success | Persist the idempotency key before the call. Retry with the same key. Read the shipment timeline before telling the customer it is booked |
+| Address flow writes an unexpected extra TMS action | Complete the workflow on confirmed `address_update` only, matching the problem statement and gold file |
+| Language menu blocks or eats the first answer | Do not ask a language question at start; detect language from each message and reply in it |
+| Hindi or Tamil reply comes back in Roman letters | Reply in the script the customer used. That is also the bonus |
+| Phone or address lands in Gemini or logs | Mask phone numbers. Send the model only the fields it must extract. Keep TMS keys off the client and out of logs |
+| Agent offers 10% off to save an RTO | Refusal is a fixed policy. The model cannot call TMS tools |
+| Brand config is a table nothing reads | The workflow checks allowed actions and greeting before it speaks or writes |
+| All Gemini keys are out of quota | Rotate keys. Tell the customer we will return. Do not invent a TMS success |
 
-## 8. Pilot Outcome
+## Week 1, if this were live
 
-The pilot will demonstrate whether an AI-driven, multilingual NDR resolution workflow can reduce manual operations effort, improve re-attempt success, and prevent avoidable RTOs.
-
-The primary outcome is a working system that detects NDRs, communicates with customers, executes validated delivery-resolution actions through the TMS, and gives operations teams visibility into every case.
+First message within 30 minutes. Reply rate. Outcome accuracy against a sample of desk reviews. TMS write success versus double-books. Rescued %. RTO rate versus the 31% baseline. Model ₹ per rescue, with a finance note if it is above ₹10. Those are the numbers for the week-1 review with Ritu, separate from the sandbox demo.
