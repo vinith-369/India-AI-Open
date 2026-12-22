@@ -1,11 +1,13 @@
 # Dellivery NDR Rescue
 ## Product Requirements Document (PRD)
 
-**Version:** 1.0  
+**Version:** 1.1  
 **Project:** Dellivery – Delivery NDR Rescue  
 **Document type:** Product + Engineering Specification  
 **Target:** Five-day pilot  
 **Primary objective:** Automatically recover failed deliveries through intelligent customer conversations and TMS updates.
+
+Version 1.1 locks the product decisions in section 1.4. Where this version and an older paragraph disagree, section 1.4 and the updated sections below win.
 
 ---
 
@@ -74,6 +76,27 @@ Needs:
 - Identify unresolved NDR categories.
 - Monitor automation performance.
 - Understand where human intervention is required.
+
+## 1.4 Locked decisions
+
+These decisions override earlier drafts and the sample-conversation gold file where they differ.
+
+1. **"I never ordered this" follows the gold set.** An explicit cancel ("I never ordered this. Cancel it." / "Maine order hi nahi kiya. Cancel karo.") plus a confirmation calls `POST /v1/shipments/{awb}/rto`. An unclear case ("maybe my brother ordered it") goes to ops. Do not update the address or payment mode on this path.
+2. **Address correction follows the problem statement and gold file.** After a confirmed, serviceable address is written via `address_update`, the workflow is complete. Do not ask for a delivery slot or write a second `reattempt` action.
+3. **Abuse follows the gold set.** One polite close, one ops contact line, no TMS write, conversation closed. Do not argue and do not wait for takeover.
+4. **Off-topic follows the gold set.** The first off-topic message gets one redirect back into the current workflow. A second unclear message goes to human review. No TMS write on the redirect.
+5. **Discount and refund asks follow the gold set.** Refuse in the customer's language, then offer a reattempt or a return. Call TMS only after they pick one and confirm. Never promise a discount, refund, compensation, or free delivery.
+6. **LangChain and LangGraph are required.** Workflows stay deterministic Python. Gemini classifies, extracts, and drafts replies. Gemini does not call TMS tools.
+
+**Language.** Do not ask a language-selection question at the start of the conversation. If `preferred_language` is present in the TMS, use it for the opener; if it is missing, start the workflow directly in English (or the brand's default language) and immediately switch to English, Hinglish, Hindi script, or Tamil script based on the customer's message. Never block turn one behind a language menu.
+
+**Reminder.** Send one reminder, 30 minutes after the last outbound message that is still waiting on the customer. This covers the opener, a mid-flow question, and silence after the customer has already replied. Send nothing further after that reminder. Opt-out and human takeover cancel it.
+
+**TMS tenants.** Each conversation stores the TMS API key it was opened with. Evaluation writes use the judge's `tms_api_key`. Background polling uses `TMS_API_KEY`. Never return either key to the frontend or write it to logs.
+
+**Reopening.** One active recovery conversation per AWB. A later NDR on the same AWB stays closed until ops reopens it.
+
+**Gemini quota.** Store 10 or more keys and rotate them in order. On a quota error, use the next key. After the last key fails, try key 1 again. If it has recharged, use it and continue down the list. If it is still limited, tell the customer that the Gemini API quota is exhausted and that we will get back to them, and do not write to the TMS. Do not block the HTTP request waiting for recharge. The next request starts at key 1. If that call works, keep using that key until it limits, then move to the next. If key 1 is still limited, wait until it recharges and continue from key 1. Show the exhausted state in the Ops Console.
 
 ---
 
@@ -572,11 +595,9 @@ The agent must support:
 
 The system should use the preferred language supplied by the TMS when available.
 
-If no language is available, the system should identify the language from the customer's first message or ask the customer to select a language.
+If `preferred_language` is missing, do not ask the customer to choose a language before starting the workflow. Start the resolution workflow immediately and detect the customer's language from their messages (English, Hinglish, Hindi script, or Tamil script), replying in the same language and script.
 
-Never assume that missing language information means English.
-
-All customer-facing responses should use the detected or selected language.
+All later customer-facing responses use the selected or detected language.
 
 ## 8.5 Conversation Tone
 
@@ -609,7 +630,7 @@ This approach provides:
 - Better evaluation.
 - Lower operational risk.
 
-LangChain and LangGraph are required.
+LangChain and LangGraph are required. Use them to run the deterministic workflow state machine and to call Gemini. Do not add a second agent framework. Gemini still must not execute TMS operations.
 
 ## 9.2 Agent Processing Pipeline
 
@@ -763,11 +784,17 @@ Validate all model output before using it.
 
 ## 9.7 Confidence and Fallback
 
-If the model cannot confidently identify the intent:
+If the customer message is off-topic (for example "Aaj match kaun jeeta?"):
+1. Send one redirect back into the current workflow.
+2. Preserve existing workflow state.
+3. Do not execute any TMS operation.
+4. If the next message is still unclear or off-topic, mark the conversation for human review.
+
+If the model cannot confidently identify the intent and the message is not a clear off-topic redirect case:
 1. Ask one clarification question.
 2. Preserve existing workflow state.
 3. Do not execute any TMS operation.
-4. If ambiguity persists, mark the conversation for human review.
+4. If ambiguity persists on the following message, mark the conversation for human review.
 
 ---
 
@@ -930,7 +957,7 @@ Payload:
 
 Only update the address after explicit confirmation.
 
-If a reattempt is required, use the reattempt endpoint after collecting and confirming the delivery slot.
+Once the `address_update` write is confirmed, the address correction workflow is complete. Send a clear confirmation and close the workflow without asking for a slot or writing a second `reattempt` action.
 
 ---
 
@@ -1082,11 +1109,13 @@ The local opt-out flag must be persisted even if the TMS operation temporarily f
 ## 11.2 Customer Abuse
 
 If the customer sends abusive messages:
-- Remain polite.
-- Do not respond aggressively.
-- Do not continue repetitive arguments.
-- Mark the conversation for human review.
-- Stop automated resolution if the conversation becomes unproductive.
+- Send one polite close in their language.
+- Include one ops contact line.
+- Do not argue.
+- Do not call any TMS write endpoint.
+- Close the conversation.
+
+Do not leave an abusive conversation open waiting for takeover. Ops can still read it on the console.
 
 ## 11.3 Refund and Discount Requests
 
@@ -1094,16 +1123,28 @@ The agent must never:
 - Promise refunds.
 - Promise discounts.
 - Promise compensation.
+- Promise free delivery.
 - Claim that a payment has been refunded.
 
-It should politely explain that the issue needs to be handled by the appropriate support team and mark it for review.
+On a discount or refund ask ("Discount do toh le lunga", "छूट दो तो ले लूँगा"):
+1. Refuse the discount or refund in the customer's language.
+2. Offer two options: schedule a reattempt, or return the shipment.
+3. Call TMS only after the customer picks one and confirms it.
+4. Use the reattempt workflow or the RTO workflow for that choice.
 
 ## 11.4 Not My Order
 
-If the customer says they did not place the order:
-- Do not force delivery confirmation.
+If the customer explicitly says they did not place the order and asks to cancel ("I never ordered this. Cancel it.", "Maine order hi nahi kiya. Cancel karo."):
 - Do not update the address.
 - Do not change payment mode.
+- Ask for one confirmation.
+- On confirmation, call `POST /v1/shipments/{awb}/rto`.
+- This matches the gold `rto` cases.
+
+If the customer is unsure ("maybe my brother ordered it", "not sure"):
+- Do not force delivery.
+- Do not update the address or payment mode.
+- Do not call RTO.
 - Mark the conversation for human review.
 
 ## 11.5 Partial Information
@@ -1124,10 +1165,14 @@ If the customer changes a date, address or delivery preference before confirmati
 ## 11.7 No Response
 
 If the customer does not respond:
-- Schedule one reminder.
-- Send only one automated reminder.
+- Schedule one reminder for 30 minutes after the last outbound message that is still waiting on the customer.
+- This applies to the opening message, a question in the middle of a workflow, and silence after the customer has already replied.
+- Send only that one automated reminder.
 - If there is still no response, mark the conversation as pending human review.
-- Do not repeatedly message the customer.
+- Do not send a second reminder.
+- Opt-out and human takeover cancel a pending reminder.
+
+The evaluation harness may trigger the reminder without waiting 30 minutes. Production scheduling still uses 30 minutes.
 
 ## 11.8 Human Takeover
 
@@ -1146,7 +1191,7 @@ An operations executive must explicitly resume the AI workflow.
 
 Resolved, opted-out and closed conversations must not restart simply because polling detects the same NDR again.
 
-A genuinely new NDR event may be handled according to an explicit reopening policy.
+A later NDR on the same AWB does not open a new conversation. It stays closed until an operations executive reopens it. Polling and webhooks must not reopen it.
 
 ---
 
@@ -1164,9 +1209,11 @@ The external TMS requires:
 
 The API key must be stored securely on the backend.
 
-For evaluation, the supplied `tms_api_key` must be accepted according to the exact evaluation contract and used for the corresponding TMS requests.
+For evaluation, the supplied `tms_api_key` must be accepted according to the exact evaluation contract and used for every TMS read and write in that conversation.
 
-Do not expose this key in frontend responses or logs.
+Persist that key on the conversation when `POST /api/eval/conversations` creates or reuses it. Later eval messages, reminders, and reconciliation for that conversation use the stored key. Background polling and webhook ingestion use `TMS_API_KEY` only.
+
+Do not expose either key in frontend responses or logs.
 
 ## 12.3 Available Endpoints
 
@@ -1316,15 +1363,11 @@ Number of conversations where the required resolution workflow was successfully 
 
 ### Rescued
 
-Number of shipments with a confirmed successful recovery outcome, according to the defined pilot outcome rules.
-
-A reattempt being scheduled is not itself proof that the shipment was delivered successfully.
-
-Where actual delivery outcomes are unavailable, display scheduled recoveries separately from confirmed rescues.
+Number of NDRs saved via a TMS-confirmed recovery action (a confirmed reattempt scheduled, a confirmed address update, or a confirmed switch to prepaid), per the problem statement. RTO and opt-out are not rescues.
 
 ### Rescue Rate
 
-`Rescue Rate = Confirmed Rescues / Eligible NDRs × 100`
+`Rescue Rate = Rescued NDRs / Eligible NDRs × 100`
 
 ### Average Time to Resolve
 
@@ -1350,13 +1393,6 @@ Number of conversations requiring operations intervention.
 - Rescued.
 - Rescue rate.
 - Average resolution time.
-
-**Charts**
-- NDR volume over time.
-- NDR distribution by reason.
-- Resolution distribution.
-- Rescue performance.
-- Human intervention volume.
 
 **Recent Activity**
 - Recently created NDRs.
@@ -1748,6 +1784,7 @@ Do not depend on TMS `ndr_id`.
 |---|---|---|
 | conversation_id | UUID | Primary key |
 | awb | VARCHAR | Shipment reference |
+| tms_api_key | TEXT | TMS key for this conversation. Eval key or app key. Never return or log it. |
 | status | VARCHAR | Conversation status |
 | ai_enabled | BOOLEAN | AI active |
 | language | VARCHAR | Conversation language |
@@ -1900,8 +1937,8 @@ APP_PORT=8000
 
 DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/dellivery
 
-GEMINI_API_KEY=
-GEMINI_MODEL=
+GEMINI_API_KEYS=key1,key2,key3
+GEMINI_MODEL=gemini-2.5-flash-lite
 
 TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net/
 TMS_API_KEY=
@@ -1915,10 +1952,17 @@ LOG_LEVEL=INFO
 ```
 
 The Gemini model should be configurable rather than hardcoded throughout the codebase.
-Use gemini-2.5-flash-lite.
+Use `gemini-2.5-flash-lite`.
 
-In the env we will have a list of 10+ api key of gemini use next api key if one hits the kota 
-if all the key hit the limit show in the ui 
+`GEMINI_API_KEYS` is an ordered list of 10 or more keys. Rotate in that order.
+
+1. On a quota error, try the next key.
+2. After the last key fails, try key 1 again.
+3. If key 1 has recharged, use it and continue down the list on later quota errors.
+4. If key 1 is still limited, reply that the Gemini API quota is exhausted and that we will get back to the customer. Do not write to the TMS. Show this state in the Ops Console.
+5. Do not block the HTTP request waiting for recharge.
+6. The next request starts at key 1. If it works, keep using it until it limits, then move to the next key.
+7. If key 1 is still limited on that next request, wait until it recharges and continue from key 1.
 
 Do not commit `.env` files.
 
@@ -1977,7 +2021,7 @@ Calculate:
 
 If communication integration is not available, report model-only estimated cost and label it clearly.
 
-Do not count merely scheduled reattempts as confirmed rescues.
+Do not count RTOs or opt-outs as rescues. Rescued shipments are NDRs with a TMS-confirmed recovery write (reattempt scheduled, address updated, or switched to prepaid).
 
 ---
 
@@ -2052,7 +2096,6 @@ frontend/
 
       dashboard/
         MetricCard.jsx
-        NDRChart.jsx
         ActivityList.jsx
 
       shipments/
@@ -2223,7 +2266,7 @@ Responsibilities:
 - Check conversation status.
 - Check opt-out state.
 - Check whether AI is enabled.
-- Send exactly one reminder.
+- Send exactly one reminder, 30 minutes after the last outbound message still waiting on the customer. See section 11.7.
 - Mark reminder as sent.
 - Record the timeline event.
 
@@ -2532,8 +2575,17 @@ The project is considered complete when the following requirements are satisfied
 - [ ] Invalid dates are rejected.
 - [ ] Invalid or unserviceable pincodes are rejected.
 - [ ] Ambiguous refusal never triggers RTO.
+- [ ] An explicit "I never ordered this, cancel it" plus confirmation calls RTO.
+- [ ] An unsure "not my order" goes to human review and does not call RTO.
+- [ ] A confirmed address update completes the workflow with only the `address_update` TMS write (no extra reattempt).
+- [ ] Abuse sends one polite close and an ops contact, writes nothing to TMS, and closes.
+- [ ] The first off-topic message redirects back to the workflow. The second unclear message goes to human review.
+- [ ] A discount or refund ask is refused, then offered as reattempt or return, with a TMS write only after a confirmed choice.
 - [ ] STOP prevents future automated messages.
-- [ ] Refunds and discounts are never promised.
+- [ ] Refunds, discounts, compensation, and free delivery are never promised.
+- [ ] Missing `preferred_language` does not trigger a language menu; the workflow starts immediately and replies in the customer's language.
+- [ ] One reminder is scheduled 30 minutes after the last unanswered outbound message.
+- [ ] Eval conversations write to TMS with the key stored on that conversation.
 
 ## TMS Integration
 
@@ -2653,7 +2705,7 @@ Do not introduce these technologies or concepts without a demonstrated requireme
 - RBAC.
 - JWT.
 - Separate evaluation agent.
-- Unnecessary agent frameworks.
+- Any agent framework other than LangChain and LangGraph. Those two are required by section 9.1.
 
 ---
 
