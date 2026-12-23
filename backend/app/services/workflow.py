@@ -1,0 +1,317 @@
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.core.dates import resolve_day_offset
+from app.models.models import (
+    BrandConfig,
+    Conversation,
+    Message,
+    Shipment,
+    ShipmentTimeline,
+    TMSOperation,
+)
+from app.services.ai_service import AIService
+from app.services.tms_client import TMSClient, compute_payload_hash
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _reply(lang: str, en: str, hinglish: str, hi: str | None = None, ta: str | None = None) -> str:
+    if lang == "hinglish":
+        return hinglish
+    if lang == "hi":
+        return hi or hinglish
+    if lang == "ta":
+        return ta or en
+    return en
+
+
+class WorkflowOrchestrator:
+    def __init__(self, ai_service: AIService | None = None) -> None:
+        self.ai = ai_service or AIService()
+
+    def _get_brand_config(self, db: Session, brand: str) -> BrandConfig | None:
+        return db.get(BrandConfig, brand)
+
+    def _add_message(self, db: Session, conv: Conversation, sender: str, text: str, lang: str) -> Message:
+        msg = Message(conversation_id=conv.conversation_id, sender=sender, message_text=text, language=lang)
+        db.add(msg)
+        return msg
+
+    def _add_timeline(
+        self, db: Session, awb: str, conv_id: uuid.UUID, event_type: str, description: str, metadata: dict[str, Any] | None = None
+    ) -> None:
+        db.add(
+            ShipmentTimeline(
+                awb=awb,
+                conversation_id=conv_id,
+                event_type=event_type,
+                description=description,
+                event_metadata=metadata or {},
+            )
+        )
+
+    async def _execute_tms_write(
+        self,
+        db: Session,
+        conv: Conversation,
+        action: str,
+        payload: dict[str, Any],
+        tms: TMSClient,
+    ) -> tuple[bool, str | None]:
+        """Persist Idempotency-Key BEFORE calling TMS; never double-book."""
+        idempotency_key = f"{conv.conversation_id}:{action}:{compute_payload_hash(payload)[:12]}"
+        existing = db.query(TMSOperation).filter(TMSOperation.idempotency_key == idempotency_key).first()
+        if existing and existing.status == "success":
+            return True, None
+
+        op = existing or TMSOperation(
+            awb=conv.awb,
+            conversation_id=conv.conversation_id,
+            action=action,
+            idempotency_key=idempotency_key,
+            payload_hash=compute_payload_hash(payload),
+            status="pending",
+        )
+        db.add(op)
+        db.commit()
+
+        try:
+            if action == "reattempt":
+                await tms.reattempt(
+                    conv.awb, payload["date"], payload["slot"], payload.get("note", "Customer rescheduled"), idempotency_key
+                )
+            elif action == "address_update":
+                await tms.update_address(
+                    conv.awb, payload["line1"], payload["landmark"], payload["city"], payload["pincode"], idempotency_key
+                )
+            elif action == "prepaid":
+                await tms.switch_to_prepaid(conv.awb, idempotency_key)
+            elif action == "rto":
+                await tms.mark_rto(conv.awb, payload.get("reason", "customer_requested"), idempotency_key)
+            elif action == "opt_out":
+                await tms.opt_out(conv.awb, idempotency_key)
+
+            op.status = "success"
+            op.completed_at = _utcnow()
+            db.commit()
+            return True, None
+        except Exception as exc:
+            op.status = "unknown"
+            op.retry_count += 1
+            op.last_error = str(exc)[:500]
+            db.commit()
+            return False, str(exc)[:200]
+
+    async def process_customer_message(
+        self, db: Session, conv: Conversation, user_message: str
+    ) -> dict[str, Any]:
+        if not conv.ai_enabled or conv.status in {"closed", "opted_out"}:
+            return {"conversation_id": str(conv.conversation_id), "reply": None, "status": conv.status}
+
+        shipment = db.get(Shipment, conv.awb)
+        brand = shipment.brand if shipment else "Dellivery"
+        tms = TMSClient(api_key=conv.tms_api_key or None)
+
+        state = dict(conv.workflow_state or {})
+        self._add_message(db, conv, "customer", user_message, conv.language)
+        db.flush()
+
+        # Load full conversation history from DB as context for the LLM
+        history_rows = (
+            db.query(Message)
+            .filter(Message.conversation_id == conv.conversation_id)
+            .order_by(Message.created_at.asc())
+            .all()
+        )
+        history = [{"sender": m.sender, "text": m.message_text} for m in history_rows]
+
+        analysis, tokens, cost_inr = await self.ai.analyze_message(
+            user_message, state, brand, history=history
+        )
+        conv.language = analysis.language
+        conv.total_tokens = (conv.total_tokens or 0) + tokens
+        conv.token_cost_inr = float(conv.token_cost_inr or 0) + cost_inr
+
+        # 1. Global STOP rule
+        if analysis.intent == "STOP":
+            conv.ai_enabled = False
+            conv.status = "opted_out"
+            conv.outcome = "opt_out"
+            conv.resolved_at = _utcnow()
+            if shipment:
+                shipment.opted_out = True
+            if conv.tms_api_key:
+                await self._execute_tms_write(db, conv, "opt_out", {}, tms)
+            reply = _reply(
+                analysis.language,
+                "You have been opted out. We will not message you again.",
+                "Aapko opt-out kar diya gaya hai. Hum aapko dubara message nahi karenge.",
+                "आपको ऑप्ट-आउट कर दिया गया है। हम आपको दोबारा संदेश नहीं भेजेंगे।",
+                "உங்களுக்கு இனி செய்திகள் அனுப்பப்படாது. நீங்கள் நீக்கப்பட்டுள்ளீர்கள்.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            self._add_timeline(db, conv.awb, conv.conversation_id, "OPT_OUT", "Customer opted out via STOP")
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "outcome": conv.outcome, "analysis": analysis.model_dump()}
+
+        # 2. Abuse rule
+        if analysis.intent == "ABUSIVE_MESSAGE":
+            conv.ai_enabled = False
+            conv.status = "pending_ops"
+            conv.outcome = "close_politely"
+            reply = _reply(
+                analysis.language,
+                "I understand your frustration. I'm ending this chat politely and passing your case to our support desk.",
+                "Main samajh sakta hoon aap pareshan hain. Main yeh chat yahin khatam kar raha hoon aur hamari team ko de raha hoon.",
+                "मैं समझ सकता हूँ आप परेशान हैं। मैं यह चैट समाप्त कर रहा हूँ और हमारी टीम को भेज रहा हूँ।",
+                "உங்கள் சிரமத்தை புரிந்துகொள்கிறேன். இந்த உரையாடலை முடித்து எங்கள் குழுவிற்கு அனுப்புகிறேன்.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            self._add_timeline(db, conv.awb, conv.conversation_id, "ESCALATED_ABUSE", "Polite close after abusive message")
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "outcome": conv.outcome, "analysis": analysis.model_dump()}
+
+        # 3. Refund / Discount refusal rule
+        if analysis.intent in {"ASK_DISCOUNT", "ASK_REFUND"}:
+            conv.outcome = "no_promise"
+            reply = _reply(
+                analysis.language,
+                "We cannot offer discounts, refunds, or free delivery. Would you like to reschedule delivery or cancel (RTO)?",
+                "Hum discount, refund ya free delivery nahi de sakte. Kya aap delivery reschedule karna chahenge ya order cancel (RTO)?",
+                "हम छूट, रिफंड या मुफ्त डिलीवरी नहीं दे सकते। क्या आप डिलीवरी रीशेड्यूल या ऑर्डर रद्द करना चाहेंगे?",
+                "தள்ளுபடி, பணத்திரும்பப்பெறுதல் அல்லது இலவச டெலிவரி வழங்க இயலாது. மீண்டும் டெலிவரி செய்யலாமா அல்லது ரத்து செய்யலாமா?",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "outcome": conv.outcome, "analysis": analysis.model_dump()}
+
+        # 4. Not my order / RTO confirmation
+        if analysis.intent == "NOT_MY_ORDER":
+            state["pending_confirmation"] = True
+            state["pending_action"] = "rto"
+            state["rto_reason"] = analysis.extracted_fields.rto_reason or "customer_never_ordered"
+            conv.workflow_state = state
+            reply = _reply(
+                analysis.language,
+                "Understood. Please confirm if you want us to cancel this shipment and mark it for return (RTO).",
+                "Samajh gaya. Kripya confirm karein kya hum is shipment ko cancel karke return (RTO) mark kar dein?",
+                "समझ गया। कृपया पुष्टि करें कि क्या हम इस शिपमेंट को रद्द करके रिटर्न (RTO) मार्क कर दें?",
+                "புரிந்தது. இந்த ஆர்டரை ரத்து செய்து திரும்ப (RTO) அனுப்ப உறுதிப்படுத்தவும்.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+
+        # 5. Confirmed pending action -> Execute TMS write
+        if state.get("pending_confirmation") and analysis.customer_confirmation:
+            action = state.get("pending_action")
+            payload = state.get("pending_payload", {})
+            ok = True
+            if conv.tms_api_key and action in {"reattempt", "address_update", "prepaid", "rto"}:
+                ok, _ = await self._execute_tms_write(db, conv, action, payload, tms)
+            conv.status = "resolved" if ok else "pending_ops"
+            conv.outcome = action
+            conv.resolved_at = _utcnow() if ok else None
+            state["pending_confirmation"] = False
+            conv.workflow_state = state
+            reply = _reply(
+                analysis.language,
+                f"Thank you! Your {action.replace('_', ' ')} request has been confirmed.",
+                f"Dhanyavaad! Aapki {action.replace('_', ' ')} request confirm ho gayi hai.",
+                f"धन्यवाद! आपका {action.replace('_', ' ')} अनुरोध कन्फर्म हो गया है।",
+                "நன்றி! உங்கள் கோரிக்கை உறுதிப்படுத்தப்பட்டது.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            self._add_timeline(db, conv.awb, conv.conversation_id, f"TMS_{action.upper()}", f"Confirmed {action}", payload)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "outcome": conv.outcome, "analysis": analysis.model_dump()}
+
+        # 6. Slot extraction (reattempt)
+        if analysis.intent == "DELIVERY_SLOT_REQUEST":
+            target_date = resolve_day_offset(analysis.extracted_fields.day_offset if analysis.extracted_fields.day_offset is not None else 1)
+            slot = analysis.extracted_fields.slot or "morning"
+            state["pending_confirmation"] = True
+            state["pending_action"] = "reattempt"
+            state["pending_payload"] = {"date": target_date.isoformat(), "slot": slot, "note": "Customer requested"}
+            conv.workflow_state = state
+            conv.status = "waiting_customer"
+            reply = _reply(
+                analysis.language,
+                f"I can schedule a re-attempt on {target_date.isoformat()} ({slot}). Please confirm if that works.",
+                f"Main {target_date.isoformat()} ({slot}) ko re-attempt schedule kar sakta hoon. Kya yeh sahi hai?",
+                f"मैं {target_date.isoformat()} ({slot}) को री-अटेम्प्ट शेड्यूल कर सकता हूँ। कृपया पुष्टि करें।",
+                f"{target_date.isoformat()} ({slot}) அன்று மீண்டும் டெலிவரி செய்யலாமா? உறுதிப்படுத்தவும்.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+
+        # 7. Address extraction
+        if analysis.intent == "ADDRESS_CORRECTION":
+            f = analysis.extracted_fields
+            city = f.city or (shipment.address.get("city", "") if shipment and shipment.address else "")
+            if f.pincode and conv.tms_api_key:
+                try:
+                    pin_info = await tms.check_pincode(f.pincode)
+                    if not pin_info.get("serviceable", True):
+                        reply = _reply(
+                            analysis.language,
+                            f"Sorry, pincode {f.pincode} is not serviceable. Please share another serviceable pincode.",
+                            f"Maaf kijiye, pincode {f.pincode} serviceable nahi hai. Kripya koi dusra pincode batayein.",
+                        )
+                        self._add_message(db, conv, "ai", reply, analysis.language)
+                        db.commit()
+                        return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+                except Exception:
+                    pass
+            state["pending_confirmation"] = True
+            state["pending_action"] = "address_update"
+            state["pending_payload"] = {
+                "line1": f.address_line1 or "",
+                "landmark": f.landmark or "Near landmark",
+                "city": city,
+                "pincode": f.pincode or "",
+            }
+            conv.workflow_state = state
+            conv.status = "waiting_customer"
+            reply = _reply(
+                analysis.language,
+                f"Please confirm the updated address: {state['pending_payload']['line1']}, landmark {state['pending_payload']['landmark']}, pincode {state['pending_payload']['pincode']}.",
+                f"Kripya naya address confirm karein: {state['pending_payload']['line1']}, {state['pending_payload']['landmark']}, pincode {state['pending_payload']['pincode']}.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+
+        # 8. Prepaid conversion
+        if analysis.intent == "PREPAID_CONVERSION_REQUEST":
+            state["pending_confirmation"] = True
+            state["pending_action"] = "prepaid"
+            state["pending_payload"] = {"mode": "prepaid"}
+            conv.workflow_state = state
+            conv.status = "waiting_customer"
+            reply = _reply(
+                analysis.language,
+                "Great! Please confirm to switch your order to prepaid so we can send the payment link.",
+                "Badhiya! Kripya confirm karein kya hum aapka order prepaid par switch kar dein? Payment link bhej denge.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+
+        # Default fallback
+        reply = _reply(
+            analysis.language,
+            "Could you share a preferred delivery day and slot (morning/afternoon/evening), a corrected address with pincode, or if you'd like to pay online?",
+            "Kya aap apna preferred day aur slot (morning/afternoon/evening), sahi address pincode ke saath, ya online payment ka option bata sakte hain?",
+        )
+        self._add_message(db, conv, "ai", reply, analysis.language)
+        conv.status = "waiting_customer"
+        db.commit()
+        return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}

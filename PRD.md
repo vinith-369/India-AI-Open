@@ -687,22 +687,31 @@ Gemini should return structured information such as:
 
 ```json
 {
-  "intent": "CONFIRM_DELIVERY",
-  "language": "english",
+  "intent": "DELIVERY_SLOT_CONFIRMATION",
+  "language": "en",
   "extracted_fields": {
     "date": "2026-12-22",
+    "day_offset": null,
     "slot": "evening",
     "address_line1": null,
     "landmark": null,
     "city": null,
-    "pincode": null
+    "pincode": null,
+    "payment_mode": null,
+    "rto_reason": null
   },
   "customer_confirmation": true,
-  "confidence": 0.95
+  "confidence": 0.95,
+  "needs_clarification": false,
+  "clarification_reason": null
 }
 ```
 
-This is an illustrative schema. The actual implementation should define a validated Pydantic response model.
+Supported `language` values: `en`, `hinglish`, `hi`, `ta`.
+Supported `extracted_fields.slot` values: `morning`, `afternoon`, `evening`.
+Supported `extracted_fields.payment_mode` values: `prepaid`.
+
+This is the validated Pydantic response model (`AIAnalysisResult` in `backend/app/schemas/ai.py`).
 
 Gemini must not:
 - Invent a pincode.
@@ -1754,9 +1763,13 @@ Stores shipment information.
 | payment_mode | VARCHAR | COD/prepaid |
 | cod_amount | NUMERIC | COD amount |
 | customer_name | VARCHAR | Customer name |
-| customer_phone | VARCHAR | Phone |
-| address | JSONB | Delivery address |
-| shipment_status | VARCHAR | Current status |
+| customer_phone | VARCHAR | Phone (masked before LLM calls) |
+| preferred_language | VARCHAR | Optional language from NDR (`en`/`hi`/`ta`/`null`) |
+| address | JSONB | Delivery address (`line1`, `landmark`, `city`, `pincode`) |
+| items | JSONB | Order items list (`sku`, `name`, `qty`) from NDR feed |
+| shipment_status | VARCHAR | Current status (e.g. `NDR`, `RESCHEDULED`, `RTO`) |
+| next_attempt | JSONB | Scheduled next attempt from `/v1/shipments/{awb}` |
+| opted_out | BOOLEAN | Opt-out flag from `/v1/shipments/{awb}` |
 | tms_updated_at | TIMESTAMP | TMS update time |
 | synced_at | TIMESTAMP | Last synchronization |
 
@@ -1768,12 +1781,14 @@ Stores NDR event information.
 |---|---|---|
 | id | UUID | Primary key |
 | awb | VARCHAR | Shipment reference |
+| tms_ndr_id | VARCHAR | Optional audit copy of TMS `ndr_id` (not used as PK) |
 | reason_code | VARCHAR | NDR reason |
 | courier_remark | TEXT | Courier remark |
 | attempt_no | INTEGER | Attempt number |
 | attempted_at | TIMESTAMP | Attempt time |
-| status | VARCHAR | Event status |
-| event_fingerprint | VARCHAR | Unique event fingerprint |
+| status | VARCHAR | Event status (`open`/`closed`) |
+| event_fingerprint | VARCHAR | Unique event fingerprint (`SHA-256(awb|reason_code|attempt_no|attempted_at)`) |
+| raw_payload | JSONB | Original NDR event payload for audit |
 | created_at | TIMESTAMP | Created time |
 
 Do not depend on TMS `ndr_id`.
@@ -1785,10 +1800,13 @@ Do not depend on TMS `ndr_id`.
 | conversation_id | UUID | Primary key |
 | awb | VARCHAR | Shipment reference |
 | tms_api_key | TEXT | TMS key for this conversation. Eval key or app key. Never return or log it. |
-| status | VARCHAR | Conversation status |
+| status | VARCHAR | Conversation status (`open`/`waiting_customer`/`pending_ops`/`resolved`/`opted_out`/`closed`) |
+| outcome | VARCHAR | Final outcome (`reattempt`/`address_update`/`prepaid`/`rto`/`opt_out`/`close_politely`/`redirect`/`no_promise`/`no_reply`) |
 | ai_enabled | BOOLEAN | AI active |
-| language | VARCHAR | Conversation language |
+| language | VARCHAR | Conversation language (`en`/`hinglish`/`hi`/`ta`) |
 | workflow_state | JSONB | Current state |
+| total_tokens | INTEGER | Cumulative LLM token usage |
+| token_cost_inr | NUMERIC | Cumulative LLM cost in INR |
 | reminder_sent_at | TIMESTAMP | Reminder timestamp |
 | created_at | TIMESTAMP | Created time |
 | updated_at | TIMESTAMP | Updated time |
