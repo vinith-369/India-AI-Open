@@ -1,10 +1,10 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.core.dates import resolve_day_offset
+from app.core.dates import is_valid_reattempt_date, resolve_day_offset, valid_reattempt_dates
 from app.models.models import (
     BrandConfig,
     Conversation,
@@ -111,7 +111,14 @@ class WorkflowOrchestrator:
     async def process_customer_message(
         self, db: Session, conv: Conversation, user_message: str
     ) -> dict[str, Any]:
-        if not conv.ai_enabled or conv.status in {"closed", "opted_out"}:
+        if conv.status in {"closed", "opted_out"}:
+            return {"conversation_id": str(conv.conversation_id), "reply": None, "status": conv.status}
+
+        # During human takeover: save the customer's message so ops sees it, without calling AI or TMS
+        if not conv.ai_enabled:
+            self._add_message(db, conv, "customer", user_message, conv.language)
+            conv.updated_at = _utcnow()
+            db.commit()
             return {"conversation_id": str(conv.conversation_id), "reply": None, "status": conv.status}
 
         shipment = db.get(Shipment, conv.awb)
@@ -232,9 +239,68 @@ class WorkflowOrchestrator:
             db.commit()
             return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "outcome": conv.outcome, "analysis": analysis.model_dump()}
 
+        # 5b. Rejected pending action -> clear pending_confirmation and ask what works instead
+        if state.get("pending_confirmation") and not analysis.customer_confirmation and (
+            analysis.intent in {"CUSTOMER_REFUSAL", "CUSTOMER_NOT_INTERESTED"}
+            or user_message.lower().strip() in {"no", "nope", "nah", "nahi", "wrong", "change", "cancel", "नहीं", "இல்லை"}
+        ):
+            prev_action = state.get("pending_action", "")
+            state["pending_confirmation"] = False
+            state.pop("pending_action", None)
+            state.pop("pending_payload", None)
+            conv.workflow_state = state
+            conv.status = "waiting_customer"
+            if prev_action == "reattempt":
+                reply = _reply(
+                    analysis.language,
+                    "No problem! Which other day (today to +3 days, no Sunday) and slot (morning/afternoon/evening) works for you?",
+                    "Koi baat nahi! Kaun sa dusra din (aaj se +3 din, Sunday nahi) aur slot (morning/afternoon/evening) sahi rahega?",
+                )
+            elif prev_action == "address_update":
+                reply = _reply(
+                    analysis.language,
+                    "No problem! Please share the corrected house/flat number, landmark, and pincode.",
+                    "Koi baat nahi! Kripya sahi house/flat number, landmark aur pincode dubara bhejein.",
+                )
+            elif prev_action == "rto":
+                reply = _reply(
+                    analysis.language,
+                    "Okay, I won't cancel the shipment. Would you like to schedule a re-delivery slot or update your address?",
+                    "Theek hai, shipment cancel nahi kar rahe. Kya aap re-delivery slot ya naya address dena chahenge?",
+                )
+            else:
+                reply = _reply(
+                    analysis.language,
+                    "No problem! Would you like to pick another delivery slot, update the address, or cancel the order?",
+                    "Koi baat nahi! Kya aap koi dusra delivery slot, naya address, ya order cancel karna chahenge?",
+                )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+
         # 6. Slot extraction (reattempt)
         if analysis.intent == "DELIVERY_SLOT_REQUEST":
-            target_date = resolve_day_offset(analysis.extracted_fields.day_offset if analysis.extracted_fields.day_offset is not None else 1)
+            target_date: date | None = None
+            if analysis.extracted_fields.date:
+                try:
+                    parsed_date = date.fromisoformat(analysis.extracted_fields.date)
+                    if not is_valid_reattempt_date(parsed_date):
+                        allowed = ", ".join(d.isoformat() for d in valid_reattempt_dates())
+                        reply = _reply(
+                            analysis.language,
+                            f"Sorry, {parsed_date.isoformat()} isn't available (must be today to +3 days IST, no Sundays). Please pick from: {allowed}.",
+                            f"Maaf kijiye, {parsed_date.isoformat()} available nahi hai (aaj se +3 din IST, Sunday nahi). Kripya inmein se chunein: {allowed}.",
+                        )
+                        self._add_message(db, conv, "ai", reply, analysis.language)
+                        db.commit()
+                        return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+                    target_date = parsed_date
+                except ValueError:
+                    pass
+            if target_date is None:
+                target_date = resolve_day_offset(
+                    analysis.extracted_fields.day_offset if analysis.extracted_fields.day_offset is not None else 1
+                )
             slot = analysis.extracted_fields.slot or "morning"
             state["pending_confirmation"] = True
             state["pending_action"] = "reattempt"

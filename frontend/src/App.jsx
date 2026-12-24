@@ -87,14 +87,29 @@ export default function App() {
   }, [reasonFilter, statusFilter, takeoverOnly]);
 
   useEffect(() => {
-    if (!selected?.awb) {
+    if (!selected?.conversation_id) {
       setTimeline([]);
       return;
     }
-    apiFetch(`/api/ops/shipments/${selected.awb}/timeline`)
-      .then(setTimeline)
-      .catch(() => setTimeline([]));
-  }, [selected?.awb, selected?.messages?.length]);
+    let cancelled = false;
+    Promise.all([
+      apiFetch(`/api/ops/conversations/${selected.conversation_id}`),
+      apiFetch(`/api/ops/shipments/${selected.awb}/timeline`),
+    ])
+      .then(([fullConv, tl]) => {
+        if (cancelled) return;
+        setSelected((prev) =>
+          prev && prev.conversation_id === fullConv.conversation_id ? fullConv : prev
+        );
+        setTimeline(tl);
+      })
+      .catch(() => {
+        if (!cancelled) setTimeline([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected?.conversation_id]);
 
   async function syncTMS() {
     setSyncing(true);
@@ -329,9 +344,9 @@ export default function App() {
               <div className="card thread-card">
                 <div className="thread-head">
                   <div className="thread-title">{selected ? selected.awb : "Select a conversation"}</div>
-                  {selected && (
+                  {selected && selected.status !== "opted_out" && (
                     <button className={`btn ${selected.ai_enabled ? "primary" : ""}`} onClick={toggleTakeover}>
-                      {selected.ai_enabled ? "Take over" : "Resume AI"}
+                      {selected.ai_enabled ? "Take over (Human)" : "Resume AI Takeover"}
                     </button>
                   )}
                 </div>

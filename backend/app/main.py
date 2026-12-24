@@ -7,7 +7,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 logging.basicConfig(
     level=logging.INFO,
@@ -16,6 +16,7 @@ logging.basicConfig(
 logger = logging.getLogger("ndr_rescue.api")
 
 from app.core.database import Base, engine, get_db
+from app.core.redis_client import get_cached_metrics, invalidate_metrics_cache, set_cached_metrics
 from app.models.models import (
     Conversation,
     Message,
@@ -92,7 +93,9 @@ async def post_customer_message(
     conv = db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return await orchestrator.process_customer_message(db, conv, body.message)
+    res = await orchestrator.process_customer_message(db, conv, body.message)
+    invalidate_metrics_cache()
+    return res
 
 
 # --- Eval APIs (uses exact same WorkflowOrchestrator) ---
@@ -141,6 +144,10 @@ async def eval_send_message(
 # --- Ops Console APIs ---
 @app.get("/api/ops/dashboard/metrics", response_model=DashboardMetricsOut)
 def get_dashboard_metrics(db: Session = Depends(get_db)):
+    cached = get_cached_metrics()
+    if cached is not None:
+        return cached
+
     total_ndrs = db.query(func.count(NDREvent.id)).scalar() or 0
     contacted = db.query(func.count(Conversation.conversation_id)).scalar() or 0
     resolved = db.query(func.count(Conversation.conversation_id)).filter(Conversation.status == "resolved").scalar() or 0
@@ -208,7 +215,7 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
             or 0
         )
 
-    return DashboardMetricsOut(
+    result = DashboardMetricsOut(
         total_ndrs=total_ndrs,
         contacted=contacted,
         resolved=resolved,
@@ -222,6 +229,8 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
         cod_value_rescued_inr=round(cod_value_rescued, 2),
         rescue_rate_by_reason=rescue_rate_by_reason,
     )
+    set_cached_metrics(result.model_dump())
+    return result
 
 
 @app.get("/api/ops/shipments", response_model=list[ShipmentOut])
@@ -237,7 +246,7 @@ def list_conversations(
     limit: int = 100,
     db: Session = Depends(get_db),
 ):
-    q = db.query(Conversation)
+    q = db.query(Conversation).options(selectinload(Conversation.messages))
     if status:
         q = q.filter(Conversation.status == status)
     if human_takeover is True:
@@ -252,7 +261,12 @@ def list_conversations(
 
 @app.get("/api/ops/conversations/{conversation_id}", response_model=ConversationOut)
 def get_ops_conversation(conversation_id: uuid.UUID, db: Session = Depends(get_db)):
-    conv = db.get(Conversation, conversation_id)
+    conv = (
+        db.query(Conversation)
+        .options(selectinload(Conversation.messages))
+        .filter(Conversation.conversation_id == conversation_id)
+        .first()
+    )
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return conv
@@ -266,6 +280,7 @@ def ops_takeover(conversation_id: uuid.UUID, db: Session = Depends(get_db)):
     conv.ai_enabled = False
     conv.status = "pending_ops"
     db.commit()
+    invalidate_metrics_cache()
     return {"status": "ok", "ai_enabled": False}
 
 
@@ -279,6 +294,7 @@ def ops_resume(conversation_id: uuid.UUID, db: Session = Depends(get_db)):
     conv.ai_enabled = True
     conv.status = "waiting_customer"
     db.commit()
+    invalidate_metrics_cache()
     return {"status": "ok", "ai_enabled": True}
 
 
@@ -313,6 +329,7 @@ def get_shipment_timeline(awb: str, db: Session = Depends(get_db)):
 async def trigger_tms_sync(start_page: int = 1, max_pages: int | None = None, db: Session = Depends(get_db)):
     try:
         result = await poll_open_ndrs(db, start_page=start_page, max_pages=max_pages)
+        invalidate_metrics_cache()
         return {"status": "ok", **result}
     except Exception as exc:
         logger.exception("[SYNC] Failed to sync TMS NDRs: %s", exc)

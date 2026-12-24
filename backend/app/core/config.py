@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     tms_tenant_id: str = ""
     gemini_api_keys: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    upstash_redis_rest_url: str = ""
+    upstash_redis_rest_token: str = ""
     app_env: str = "development"
     poll_interval_seconds: int = 120
     enable_scheduler: bool = False

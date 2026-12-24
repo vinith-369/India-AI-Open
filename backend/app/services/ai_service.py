@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 from typing import Any
 
 from app.core.config import settings
@@ -112,8 +113,11 @@ def _heuristic_analyze(message: str, workflow_state: dict[str, Any]) -> AIAnalys
 
 
 class AIService:
+    KEY_COOLDOWN_SECONDS = 60.0
+
     def __init__(self) -> None:
         self._key_index = 0
+        self._cooldown_until: dict[int, float] = {}
 
     def _next_key(self) -> str | None:
         keys = settings.gemini_key_list
@@ -157,9 +161,12 @@ class AIService:
 
         last_error: Exception | None = None
         num_keys = len(keys)
+        now = time.monotonic()
         start_idx = self._key_index % num_keys
         for attempt in range(num_keys):
             idx = (start_idx + attempt) % num_keys
+            if self._cooldown_until.get(idx, 0.0) > now:
+                continue
             api_key = keys[idx]
             try:
                 client = genai.Client(api_key=api_key)
@@ -173,6 +180,7 @@ class AIService:
                     ),
                 )
                 self._key_index = (idx + 1) % num_keys
+                self._cooldown_until.pop(idx, None)
                 parsed = AIAnalysisResult.model_validate_json(response.text or "{}")
                 usage = getattr(response, "usage_metadata", None)
                 total_tokens = int(getattr(usage, "total_token_count", 0) or 0)
@@ -181,7 +189,8 @@ class AIService:
                 return parsed, total_tokens, cost_inr
             except Exception as exc:
                 last_error = exc
-                logger.warning("[AI] Gemini key #%d/%d failed: %s", idx + 1, num_keys, exc)
+                self._cooldown_until[idx] = time.monotonic() + self.KEY_COOLDOWN_SECONDS
+                logger.warning("[AI] Gemini key #%d/%d failed (cooldown 60s): %s", idx + 1, num_keys, exc)
 
         raise GeminiAPIExhaustedError(
             f"All {num_keys} Gemini API keys hit rate limits or failed. Last error: {last_error}"
