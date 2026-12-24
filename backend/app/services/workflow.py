@@ -102,6 +102,24 @@ class WorkflowOrchestrator:
             db.commit()
             return True, None
         except Exception as exc:
+            # Reconcile lost response: check if the write actually landed on the TMS
+            try:
+                ship = await tms.get_shipment(conv.awb)
+                timeline = ship.get("timeline") or []
+                reconciled = (
+                    (action == "opt_out" and bool(ship.get("opted_out")))
+                    or (action == "reattempt" and ship.get("next_attempt") is not None)
+                    or (action == "prepaid" and str(ship.get("payment_mode", "")).lower() == "prepaid")
+                    or (action == "rto" and "rto" in str(ship.get("status", "")).lower())
+                    or any(action.replace("_update", "") in str(ev.get("event", "")).lower() for ev in timeline)
+                )
+                if reconciled:
+                    op.status = "success"
+                    op.completed_at = _utcnow()
+                    db.commit()
+                    return True, None
+            except Exception:
+                pass
             op.status = "unknown"
             op.retry_count += 1
             op.last_error = str(exc)[:500]

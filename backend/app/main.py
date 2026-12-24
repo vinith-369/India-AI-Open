@@ -15,6 +15,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ndr_rescue.api")
 
+from app.core.config import settings
 from app.core.database import Base, engine, get_db
 from app.core.redis_client import get_cached_metrics, invalidate_metrics_cache, set_cached_metrics
 from app.models.models import (
@@ -35,6 +36,8 @@ from app.schemas.api import (
 )
 from app.services.ai_service import GeminiAPIExhaustedError
 from app.services.ingestion import poll_open_ndrs, upsert_ndr_event
+from app.services.scheduler import start_scheduler, stop_scheduler
+from app.services.tms_client import TMSClient
 from app.services.workflow import WorkflowOrchestrator
 
 orchestrator = WorkflowOrchestrator()
@@ -43,7 +46,10 @@ orchestrator = WorkflowOrchestrator()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    if settings.enable_scheduler:
+        start_scheduler()
     yield
+    stop_scheduler()
 
 
 app = FastAPI(title="Dellivery NDR Rescue API", version="1.0.0", lifespan=lifespan)
@@ -98,47 +104,70 @@ async def post_customer_message(
     return res
 
 
-# --- Eval APIs (uses exact same WorkflowOrchestrator) ---
-@app.post("/api/eval/conversations", response_model=ConversationOut)
-def eval_create_conversation(body: EvalCreateConversationRequest, db: Session = Depends(get_db)):
-    awb = body.awb or f"EVAL-{uuid.uuid4().hex[:10].upper()}"
-    shipment = db.get(Shipment, awb)
-    if not shipment:
-        shipment = Shipment(
-            awb=awb,
-            brand=body.brand,
-            payment_mode="COD",
-            cod_amount=body.cod_amount,
-            customer_name=body.customer_name,
-            preferred_language=body.language,
-            address={"line1": body.address_line1, "city": body.city, "pincode": body.pincode},
-            shipment_status="NDR",
-        )
-        db.add(shipment)
-        db.flush()
+# --- Eval APIs (automated test hooks, gated by ENABLE_EVAL_API) ---
+@app.post("/api/eval/conversations")
+async def eval_create_conversation(body: dict, db: Session = Depends(get_db)):
+    if not settings.enable_eval_api:
+        raise HTTPException(status_code=404, detail="Eval API is disabled")
+    awb = (body.get("awb") or "").strip()
+    tms_api_key = (body.get("tms_api_key") or settings.tms_api_key).strip()
+    if not awb:
+        raise HTTPException(status_code=400, detail="awb is required")
 
-    conv = Conversation(
-        awb=awb,
-        tms_api_key=body.tms_api_key or "",
-        status="waiting_customer",
-        ai_enabled=True,
-        language=body.language or "en",
-        workflow_state={"workflow": body.reason_code, "current_step": "START", "pending_confirmation": False},
+    if tms_api_key:
+        tms = TMSClient(api_key=tms_api_key)
+        try:
+            ndr_resp = await tms.get_ndr_by_awb(awb)
+            items = ndr_resp.get("data") or []
+            if items:
+                upsert_ndr_event(db, items[0], tms_api_key=tms_api_key)
+        except Exception as exc:
+            logger.warning("[EVAL] Failed to fetch NDR for AWB=%s from TMS: %s", awb, exc)
+
+    conv = (
+        db.query(Conversation)
+        .filter(Conversation.awb == awb)
+        .order_by(Conversation.created_at.desc())
+        .first()
     )
-    db.add(conv)
-    db.commit()
-    db.refresh(conv)
-    return conv
+    if not conv:
+        raise HTTPException(status_code=404, detail=f"No NDR found for AWB {awb}")
+
+    if tms_api_key and conv.tms_api_key != tms_api_key:
+        conv.tms_api_key = tms_api_key
+        db.commit()
+
+    invalidate_metrics_cache()
+    msgs = (
+        db.query(Message)
+        .filter(Message.conversation_id == conv.conversation_id, Message.sender == "ai")
+        .order_by(Message.created_at.asc())
+        .all()
+    )
+    return {
+        "conversation_id": str(conv.conversation_id),
+        "messages": [{"text": m.message_text} for m in msgs],
+    }
 
 
 @app.post("/api/eval/conversations/{conversation_id}/messages")
 async def eval_send_message(
-    conversation_id: uuid.UUID, body: SendMessageRequest, db: Session = Depends(get_db)
+    conversation_id: uuid.UUID, body: dict, db: Session = Depends(get_db)
 ):
+    if not settings.enable_eval_api:
+        raise HTTPException(status_code=404, detail="Eval API is disabled")
     conv = db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return await orchestrator.process_customer_message(db, conv, body.message)
+
+    text = body.get("text") if body.get("text") is not None else body.get("message", "")
+    if not str(text).strip():
+        raise HTTPException(status_code=400, detail="text is required")
+
+    res = await orchestrator.process_customer_message(db, conv, str(text))
+    invalidate_metrics_cache()
+    reply = res.get("reply")
+    return {"messages": [{"text": reply}] if reply else []}
 
 
 # --- Ops Console APIs ---

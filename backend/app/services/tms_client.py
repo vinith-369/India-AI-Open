@@ -93,6 +93,9 @@ class TMSClient:
     async def list_ndr(self, status: str = "open", page: int = 1, per_page: int = 50) -> dict[str, Any]:
         return await self._request("GET", "/v1/ndr", params={"status": status, "page": page, "per_page": per_page})
 
+    async def get_ndr_by_awb(self, awb: str) -> dict[str, Any]:
+        return await self._request("GET", "/v1/ndr", params={"awb": awb})
+
     async def get_shipment(self, awb: str) -> dict[str, Any]:
         return await self._request("GET", f"/v1/shipments/{awb}")
 

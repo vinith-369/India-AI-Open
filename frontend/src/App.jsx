@@ -216,11 +216,6 @@ export default function App() {
                 <div className="kpi-sub">of {metrics?.total_ndrs ?? 0} NDRs</div>
               </div>
               <div className="kpi-card">
-                <div className="kpi-label">Avg time to resolve</div>
-                <div className="kpi-value">{metrics?.avg_time_to_resolve_minutes ?? 0} min</div>
-                <div className="kpi-sub">NDR to TMS update</div>
-              </div>
-              <div className="kpi-card">
                 <div className="kpi-label">AI cost per rescue</div>
                 <div className="kpi-value">₹{metrics?.cost_per_rescue_inr ?? 0}</div>
                 <div className="kpi-sub">Model cost only</div>
