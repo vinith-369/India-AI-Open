@@ -35,15 +35,20 @@ flowchart LR
 ### 2.1 Reliability (Surviving a Flaky TMS & Never Double-Booking)
 - **Idempotency-Key Persistence Before Write**: Before calling any mutating TMS endpoint (`reattempt`, `address`, `payment-mode`, `rto`, `opt-out`), a row is committed to `tms_operations` with a unique `idempotency_key` and `payload_hash`. Retries always reuse the exact same key.
 - **Token-Bucket Rate Limiter & Backoff**: The `TMSClient` enforces the 30 req/min per-key limit locally using a sliding/token-bucket limiter, honors `Retry-After` on `429`, and uses exponential backoff with jitter on `5xx`.
-- **Lost-Response Reconciliation**: If a write times out or returns `5xx` with unknown server outcome, the operation is marked `unknown`. Before retrying or telling the customer it succeeded, the backend queries `GET /v1/shipments/{awb}` and checks `timeline`/`next_attempt`.
+- **Lost-Response Reconciliation**: If a write times out or returns `5xx` with unknown server outcome, `_execute_tms_write()` immediately re-reads `GET /v1/shipments/{awb}` (`opted_out`, `next_attempt`, `payment_mode`, `status`, `timeline`) before marking the operation `unknown`. A background reconciliation job (`app/services/scheduler.py`, every 2 min) retries any remaining `unknown` rows.
+- **Database Pool Stability (Supabase Pooler)**: `app/core/database.py` enables `pool_pre_ping=True`, `pool_recycle=180`, and PostgreSQL TCP keepalives (`keepalives_idle=30`, `keepalives_interval=10`, `keepalives_count=3`) to survive idle SSL drops.
+- **Multi-Key Gemini Rotation & Cooldown**: `AIService` rotates round-robin across all keys in `GEMINI_API_KEYS`, places failed/rate-limited keys on a **60-second cooldown**, and raises `GeminiAPIExhaustedError` (HTTP `503`) if all configured keys fail (no silent fake reply in live mode).
+- **Single-Reminder Policy**: `run_reminder_job()` (`app/services/scheduler.py`, every 1 min) sends at most **one** reminder after 30 minutes of silence (enforced by `reminder_jobs` unique constraint), then escalates silent conversations to `pending_ops` (`outcome=no_reply`). Both background jobs are gated by `ENABLE_SCHEDULER`.
 - **Deterministic State Machine (AI Never Calls Tools)**: Gemini only classifies intent, detects language, and extracts structured fields (`AIAnalysisResult`). The Python `WorkflowOrchestrator` enforces business rules (IST date window today..+3 excluding Sunday, pincode serviceability check, no discounts/refunds, confirmation before write).
 - **One Active Conversation per AWB**: Enforced at the PostgreSQL layer via a partial unique index on `conversations(awb) WHERE status IN ('open', 'waiting_customer', 'pending_ops')`.
 
 ### 2.2 Scalability (Stateless Workers & Async I/O)
 - **Database-Backed State**: Zero in-memory conversation state. `workflow_state` lives in `conversations.workflow_state` (`JSONB`), and every message is its own row in `messages`. Horizontal scaling of FastAPI instances is safe out of the box.
 - **Async HTTP & Connection Pooling**: `httpx.AsyncClient` for non-blocking TMS and Gemini calls, and SQLAlchemy 2.x with connection pooling (`pool_pre_ping=True`).
-- **Dual Ingestion (Polling + Webhook)**: Because TMS webhooks drop events, the poller is the authoritative source of truth and deduplicates via `event_fingerprint = SHA-256(awb|reason_code|attempt_no|attempted_at)`.
-- **Indexed Access Paths**: Indexes on `awb`, `status`, `event_fingerprint`, `idempotency_key`, `conversation_id`, and `created_at` keep Ops dashboard queries fast at 2,000+ NDRs and beyond.
+- **Single-Query SQL Dashboard Aggregations**: `GET /api/ops/dashboard/metrics` runs one PostgreSQL CTE query (`FILTER (WHERE ...)` + `jsonb_object_agg`) returning a single summary row instead of 9+ round-trips or loading full rows into Python. Live reads bypass stale cache; an Upstash Redis client (`app/core/redis_client.py`, with local fallback) is wired for cache invalidation hooks.
+- **Eager Loading & Lazy Thread Fetch**: `GET /api/ops/conversations` uses `selectinload(Conversation.messages)` to eliminate N+1 queries, and the React UI fetches full conversation history + timeline only when a thread is selected.
+- **Indexed Access Paths**: Composite indexes on `conversations(updated_at)`, `conversations(status, ai_enabled, updated_at)`, `conversations(outcome)`, `messages(conversation_id, created_at)`, `shipment_timeline(awb, occurred_at)`, `tms_operations(status, updated_at)`, and `shipments(synced_at)` keep Ops queries fast at 2,000+ NDRs.
+- **Dual Ingestion (Polling + Webhook)**: Because TMS webhooks drop events, `poll_open_ndrs()` paginates until `next_page` is `null` and deduplicates via `event_fingerprint = SHA-256(awb|reason_code|attempt_no|attempted_at)`.
 
 ### 2.3 Maintainability (Clean Layering & Contracts)
 - **Clear Separation of Concerns**:
@@ -53,7 +58,9 @@ flowchart LR
   - `app/services/workflow.py`: Pure, testable state machine implementing all 5 NDR workflows and global rules (`STOP`, abuse, discount refusal, not my order, off-topic).
   - `app/models/`: SQLAlchemy 2.x ORM models matching `PRD.md` Section 15.
   - `app/schemas/`: Pydantic v2 DTOs for APIs, TMS payloads, and AI outputs.
-- **Same Engine for Chat & Eval**: Both customer chat (`/api/customer/...`) and the evaluation harness (`/api/eval/...`) execute the exact same `WorkflowOrchestrator`, guaranteeing zero drift between eval metrics and live behavior.
+- **Same Engine for Chat & Eval**: Both customer chat (`/api/customer/...`) and the automated test hooks (`POST /api/eval/conversations` with `{"awb","tms_api_key"}` and `POST /api/eval/conversations/{id}/messages` with `{"text"}`, gated by `ENABLE_EVAL_API`) execute the exact same `WorkflowOrchestrator`, guaranteeing zero drift between eval metrics and live behavior.
+- **Mockup-Aligned React UI**: Three views in `frontend/src/App.jsx` — **Overview** (5 KPI cards, rescue funnel, scrollable Needs you now queue, rescue rate by reason table), **Conversations** (3-column layout with scrollable list, `reason_code`/`status`/Human Takeover filters, direct ops reply during takeover, Resume AI Takeover toggle, Outcome & Shipment Timeline cards), and **Customer chat** (WhatsApp-style demo & testing simulator).
+- **Offline Eval Harness**: `backend/scripts/run_eval.py` evaluates all 300 sample conversations in `dellivery_pack/sample_conversations.jsonl` (**294/300 = 98.0%** baseline).
 - **Brand Config Table**: Greetings, supported languages, reminder intervals, and allowed actions are read from `brand_configs` at runtime.
 
 ### 2.4 Security & Privacy (Legal Compliance)
@@ -80,17 +87,22 @@ flowchart LR
 India-AI-Open/
 ├── PRD.md
 ├── architecture.md
+├── docs/
+│   └── discovery.md
 ├── discovery.md
 ├── dellivery_pack/
+├── mockups/
 ├── backend/
 │   ├── app/
 │   │   ├── main.py
-│   │   ├── core/          # config, database, logging, pii, dates
-│   │   ├── models/        # SQLAlchemy 2.x models
+│   │   ├── core/          # config, database, redis_client, pii, dates
+│   │   ├── models/        # SQLAlchemy 2.x models + composite indexes
 │   │   ├── schemas/       # Pydantic v2 schemas (API + AIAnalysisResult)
-│   │   ├── services/      # tms_client, ai_service, workflow, ingestion, reminders
-│   │   ├── api/           # health, customer, ops, eval, webhooks
-│   │   └── jobs/          # APScheduler background jobs
+│   │   └── services/      # tms_client, ai_service, workflow, ingestion, scheduler
+│   ├── scripts/
+│   │   └── run_eval.py    # 300-sample eval harness (98.0%)
+│   ├── tests/
+│   │   └── test_workflow.py
 │   ├── requirements.txt
 │   └── .env.example
 └── frontend/

@@ -145,7 +145,9 @@ class WorkflowOrchestrator:
 
         state = dict(conv.workflow_state or {})
         self._add_message(db, conv, "customer", user_message, conv.language)
-        db.flush()
+        conv.updated_at = _utcnow()
+        # Commit immediately so the customer's message is ALWAYS persisted even if Gemini or Redis fails
+        db.commit()
 
         # Load full conversation history from DB as context for the LLM
         history_rows = (

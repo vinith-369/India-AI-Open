@@ -159,39 +159,63 @@ class AIService:
             f"Latest customer message: {safe_message}\n"
         )
 
+        # Model waterfall: automatically fall over to backup Gemini models on 503 capacity spikes
+        model_waterfall = list(
+            dict.fromkeys(
+                [
+                    settings.gemini_model,
+                    "gemini-2.5-flash-lite",
+                    "gemini-2.0-flash",
+                ]
+            )
+        )
+
         last_error: Exception | None = None
         num_keys = len(keys)
         now = time.monotonic()
         start_idx = self._key_index % num_keys
-        for attempt in range(num_keys):
-            idx = (start_idx + attempt) % num_keys
-            if self._cooldown_until.get(idx, 0.0) > now:
-                continue
-            api_key = keys[idx]
-            try:
-                client = genai.Client(api_key=api_key)
-                response = client.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=AIAnalysisResult,
-                        temperature=0.0,
-                    ),
-                )
-                self._key_index = (idx + 1) % num_keys
-                self._cooldown_until.pop(idx, None)
-                parsed = AIAnalysisResult.model_validate_json(response.text or "{}")
-                usage = getattr(response, "usage_metadata", None)
-                total_tokens = int(getattr(usage, "total_token_count", 0) or 0)
-                cost_inr = round((total_tokens / 1000.0) * INR_PER_1K_TOKENS, 4)
-                logger.info("[AI] Gemini key #%d/%d succeeded (%d tokens, ₹%.4f)", idx + 1, num_keys, total_tokens, cost_inr)
-                return parsed, total_tokens, cost_inr
-            except Exception as exc:
-                last_error = exc
-                self._cooldown_until[idx] = time.monotonic() + self.KEY_COOLDOWN_SECONDS
-                logger.warning("[AI] Gemini key #%d/%d failed (cooldown 60s): %s", idx + 1, num_keys, exc)
+        for model_name in model_waterfall:
+            for attempt in range(num_keys):
+                idx = (start_idx + attempt) % num_keys
+                if self._cooldown_until.get(idx, 0.0) > now:
+                    continue
+                api_key = keys[idx]
+                try:
+                    client = genai.Client(api_key=api_key)
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=AIAnalysisResult,
+                            temperature=0.0,
+                        ),
+                    )
+                    self._key_index = (idx + 1) % num_keys
+                    self._cooldown_until.pop(idx, None)
+                    parsed = AIAnalysisResult.model_validate_json(response.text or "{}")
+                    usage = getattr(response, "usage_metadata", None)
+                    total_tokens = int(getattr(usage, "total_token_count", 0) or 0)
+                    cost_inr = round((total_tokens / 1000.0) * INR_PER_1K_TOKENS, 4)
+                    logger.info(
+                        "[AI] Gemini model=%s key #%d/%d succeeded (%d tokens, ₹%.4f)",
+                        model_name, idx + 1, num_keys, total_tokens, cost_inr,
+                    )
+                    return parsed, total_tokens, cost_inr
+                except Exception as exc:
+                    last_error = exc
+                    msg = str(exc)
+                    if "503" in msg or "UNAVAILABLE" in msg:
+                        # Capacity spike is per-model; keep the key active and move to the next model
+                        logger.warning("[AI] Model %s overloaded (503), trying next model in waterfall", model_name)
+                        break
+                    elif "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                        self._cooldown_until[idx] = time.monotonic() + 30.0
+                        logger.warning("[AI] Gemini key #%d/%d hit 429 (cooldown 30s)", idx + 1, num_keys)
+                    else:
+                        self._cooldown_until[idx] = time.monotonic() + 300.0
+                        logger.warning("[AI] Gemini key #%d/%d failed on %s (cooldown 300s): %s", idx + 1, num_keys, model_name, exc)
 
         raise GeminiAPIExhaustedError(
-            f"All {num_keys} Gemini API keys hit rate limits or failed. Last error: {last_error}"
+            f"All Gemini models/keys failed ({', '.join(model_waterfall)}). Last error: {last_error}"
         )

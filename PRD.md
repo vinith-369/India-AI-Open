@@ -1575,7 +1575,7 @@ These endpoints are mandatory and must remain directly callable.
 
 They must be enabled only when:
 
-`EVAL_ENABLED=true`
+`ENABLE_EVAL_API=true` (returns `404` when `false`)
 
 ### POST `/api/eval/conversations`
 
@@ -1675,28 +1675,30 @@ Returns generated agent messages.
 
 ### GET `/api/ops/dashboard/metrics`
 
-Returns dashboard metrics.
+Computed in **one single PostgreSQL CTE query** (`FILTER (WHERE ...)` + `jsonb_object_agg`) returning live metrics directly from Supabase:
+- `total_ndrs`, `contacted`, `resolved`, `rescued`, `rescue_rate`
+- `pending_human_review`, `opted_out`, `avg_time_to_resolve_minutes`
+- `cost_per_rescue_inr`, `human_takeover_rate`, `cod_value_rescued_inr`
+- `rescue_rate_by_reason` (per-reason rescue %)
+
+### POST `/api/ops/sync`
+
+Query parameters: `start_page` (default `1`), `max_pages` (default `null` — paginates until TMS returns `next_page: null`).
 
 ### GET `/api/ops/shipments`
 
 Query parameters:
-- `search`
-- `brand`
-- `reason`
-- `status`
-- `page`
-- `per_page`
+- `limit` (default `50`, max `200`)
 
 ### GET `/api/ops/conversations`
 
 Query parameters:
 - `status`
-- `brand`
-- `reason`
-- `language`
-- `ai_enabled`
-- `page`
-- `per_page`
+- `reason_code`
+- `human_takeover` (`true`/`false`)
+- `limit` (default `100`, max `500`)
+
+Uses `selectinload(Conversation.messages)` to eliminate N+1 queries.
 
 ### GET `/api/ops/conversations/{conversation_id}`
 
@@ -1884,18 +1886,16 @@ Add a unique constraint on conversation ID and reminder type so that only one re
 
 ## 15.9 Indexing
 
-Create indexes on:
-- `shipments.awb`
-- `ndr_events.awb`
-- `ndr_events.event_fingerprint`
-- `conversations.awb`
-- `conversations.status`
-- `messages.conversation_id`
-- `messages.created_at`
-- `tms_operations.idempotency_key`
-- `tms_operations.status`
-- `shipment_timeline.awb`
-- `shipment_timeline.occurred_at`
+Create single-column and composite indexes on:
+- `shipments.awb`, `shipments.synced_at` (`ix_shipments_synced_at`)
+- `ndr_events.awb`, `ndr_events.event_fingerprint`
+- `conversations.awb`, `conversations.status`, `(awb, status)` (`ix_conversations_awb_status`)
+- `conversations.updated_at` (`ix_conversations_updated_at`)
+- `(conversations.status, conversations.ai_enabled, conversations.updated_at)` (`ix_conversations_status_ai_updated`)
+- `conversations.outcome` (`ix_conversations_outcome`)
+- `messages.conversation_id`, `messages.created_at`, `(conversation_id, created_at)` (`ix_messages_conv_created`)
+- `tms_operations.idempotency_key`, `tms_operations.status`, `(status, updated_at)` (`ix_tms_ops_status_updated`)
+- `shipment_timeline.awb`, `shipment_timeline.occurred_at`, `(awb, occurred_at)` (`ix_timeline_awb_occurred`)
 
 Use foreign keys where appropriate.
 

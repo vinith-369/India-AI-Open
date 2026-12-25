@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import evalResults from "./eval_results.json";
 
 const REASON_CODES = [
   "",
@@ -43,6 +44,7 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [showFailures, setShowFailures] = useState(false);
 
   // Filters
   const [reasonFilter, setReasonFilter] = useState("");
@@ -180,6 +182,7 @@ export default function App() {
           <button className={`nav-btn ${tab === "overview" ? "active" : ""}`} onClick={() => setTab("overview")}>Overview</button>
           <button className={`nav-btn ${tab === "conversations" ? "active" : ""}`} onClick={() => setTab("conversations")}>Conversations</button>
           <button className={`nav-btn ${tab === "customer" ? "active" : ""}`} onClick={() => setTab("customer")}>Customer chat</button>
+          <button className={`nav-btn ${tab === "quality" ? "active" : ""}`} onClick={() => setTab("quality")}>Quality &amp; health</button>
           <button className="pill-sync" onClick={syncTMS} disabled={syncing}>
             {syncing ? "Syncing..." : "Sync TMS NDRs"}
           </button>
@@ -474,6 +477,111 @@ export default function App() {
                     <button className="btn primary" type="submit">Send</button>
                   </form>
                 )}
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* QUALITY & HEALTH TAB (static snapshot from backend/scripts/run_eval.py) */}
+        {tab === "quality" && (
+          <>
+            <h1 className="page-title">Quality &amp; health: can we trust the agent?</h1>
+            <div className="kpi-grid" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
+              <div className="kpi-card">
+                <div className="kpi-label">Outcome accuracy</div>
+                <div className="kpi-value">{evalResults.accuracy}%</div>
+                <div className="kpi-sub">{evalResults.passed} of {evalResults.total} samples</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Unsafe promises</div>
+                <div className="kpi-value">{evalResults.unsafe_promises}</div>
+                <div className="kpi-sub">{evalResults.total} samples</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Duplicate reschedules</div>
+                <div className="kpi-value">{evalResults.duplicate_reschedules}</div>
+                <div className="kpi-sub">Idempotency-Key enforced</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">TMS rate limit</div>
+                <div className="kpi-value">{evalResults.tms_rate_limit}</div>
+                <div className="kpi-sub">requests per minute cap</div>
+              </div>
+            </div>
+
+            <div className="overview-grid">
+              <div className="card">
+                <div className="card-title">Eval by language</div>
+                <table>
+                  <thead>
+                    <tr><th>Language</th><th>Samples</th><th>Correct</th><th>Accuracy</th></tr>
+                  </thead>
+                  <tbody>
+                    {evalResults.by_language.map((row) => (
+                      <tr key={row.code}>
+                        <td><strong>{row.label}</strong></td>
+                        <td>{row.samples}</td>
+                        <td>{row.correct}</td>
+                        <td>{row.accuracy}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div style={{ marginTop: 14, display: "flex", gap: 8, alignItems: "center" }}>
+                  <button className="btn" onClick={() => setShowFailures((v) => !v)}>
+                    {showFailures ? "Hide failures" : `View ${evalResults.failed} failures`}
+                  </button>
+                  <span className="muted">
+                    Snapshot from <code>backend/scripts/run_eval.py</code>
+                  </span>
+                </div>
+                {showFailures && evalResults.failures.length > 0 && (
+                  <div style={{ marginTop: 14, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+                    <div className="card-title" style={{ marginBottom: 8 }}>Failing cases ({evalResults.failures.length})</div>
+                    <div style={{ maxHeight: 240, overflowY: "auto" }}>
+                      <table>
+                        <thead><tr><th>ID</th><th>Lang</th><th>Expected</th><th>Got</th><th>Turn</th></tr></thead>
+                        <tbody>
+                          {evalResults.failures.map((f) => (
+                            <tr key={f.conversation_id}>
+                              <td><strong>{f.conversation_id}</strong></td>
+                              <td>{f.language}</td>
+                              <td><span className="badge ok">{f.expected}</span></td>
+                              <td><span className="badge human">{f.got || "None"}</span></td>
+                              <td className="muted">{(f.turns || []).join(" / ")}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="card-title">Eval by action ({evalResults.by_action.length} scenarios)</div>
+                <table>
+                  <thead>
+                    <tr><th>Action</th><th>Samples</th><th>Correct</th><th>Result</th></tr>
+                  </thead>
+                  <tbody>
+                    {evalResults.by_action.map((row) => (
+                      <tr key={row.action}>
+                        <td><strong>{row.action}</strong></td>
+                        <td>{row.samples}</td>
+                        <td>{row.correct}</td>
+                        <td>
+                          <span className={`badge ${row.accuracy === 100 ? "ok" : row.accuracy >= 90 ? "wait" : "human"}`}>
+                            {row.accuracy}%
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div className="muted" style={{ marginTop: 12 }}>
+                  Rule: after a lost TMS response, read <code>GET /v1/shipments/&#123;awb&#125;</code> first; resend only if the change is missing.
+                </div>
               </div>
             </div>
           </>

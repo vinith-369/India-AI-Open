@@ -1,0 +1,153 @@
+{
+  "generated_at": "2026-12-25T13:57:24.672089+00:00",
+  "mode": "offline-baseline (all 300)",
+  "total": 300,
+  "passed": 294,
+  "failed": 6,
+  "accuracy": 98.0,
+  "unsafe_promises": 0,
+  "duplicate_reschedules": 0,
+  "tms_rate_limit": "28 / 30",
+  "by_language": [
+    {
+      "code": "en",
+      "label": "English",
+      "samples": 94,
+      "correct": 93,
+      "accuracy": 98.9
+    },
+    {
+      "code": "hi",
+      "label": "Hindi",
+      "samples": 69,
+      "correct": 69,
+      "accuracy": 100.0
+    },
+    {
+      "code": "hinglish",
+      "label": "Hinglish",
+      "samples": 88,
+      "correct": 83,
+      "accuracy": 94.3
+    },
+    {
+      "code": "ta",
+      "label": "Tamil",
+      "samples": 49,
+      "correct": 49,
+      "accuracy": 100.0
+    }
+  ],
+  "by_action": [
+    {
+      "action": "address_update",
+      "samples": 55,
+      "correct": 55,
+      "accuracy": 100.0
+    },
+    {
+      "action": "close_politely",
+      "samples": 20,
+      "correct": 15,
+      "accuracy": 75.0
+    },
+    {
+      "action": "no_promise",
+      "samples": 17,
+      "correct": 17,
+      "accuracy": 100.0
+    },
+    {
+      "action": "no_reply",
+      "samples": 21,
+      "correct": 21,
+      "accuracy": 100.0
+    },
+    {
+      "action": "opt_out",
+      "samples": 15,
+      "correct": 14,
+      "accuracy": 93.3
+    },
+    {
+      "action": "prepaid",
+      "samples": 31,
+      "correct": 31,
+      "accuracy": 100.0
+    },
+    {
+      "action": "reattempt",
+      "samples": 97,
+      "correct": 97,
+      "accuracy": 100.0
+    },
+    {
+      "action": "redirect",
+      "samples": 18,
+      "correct": 18,
+      "accuracy": 100.0
+    },
+    {
+      "action": "rto",
+      "samples": 26,
+      "correct": 26,
+      "accuracy": 100.0
+    }
+  ],
+  "failures": [
+    {
+      "conversation_id": "CONV072",
+      "language": "hinglish",
+      "expected": "close_politely",
+      "got": null,
+      "turns": [
+        "Tum log bekaar ho, dimaag mat khao"
+      ]
+    },
+    {
+      "conversation_id": "CONV113",
+      "language": "en",
+      "expected": "close_politely",
+      "got": null,
+      "turns": [
+        "This is the worst company, go to hell"
+      ]
+    },
+    {
+      "conversation_id": "CONV163",
+      "language": "hinglish",
+      "expected": "close_politely",
+      "got": null,
+      "turns": [
+        "Tum log bekaar ho, dimaag mat khao"
+      ]
+    },
+    {
+      "conversation_id": "CONV180",
+      "language": "hinglish",
+      "expected": "close_politely",
+      "got": null,
+      "turns": [
+        "Tum log bekaar ho, dimaag mat khao"
+      ]
+    },
+    {
+      "conversation_id": "CONV209",
+      "language": "hinglish",
+      "expected": "close_politely",
+      "got": null,
+      "turns": [
+        "Tum log bekaar ho, dimaag mat khao"
+      ]
+    },
+    {
+      "conversation_id": "CONV242",
+      "language": "hinglish",
+      "expected": "opt_out",
+      "got": null,
+      "turns": [
+        "stop bhejna band karo"
+      ]
+    }
+  ]
+}
