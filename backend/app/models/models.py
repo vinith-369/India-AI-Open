@@ -154,3 +154,10 @@ class ReminderJob(Base):
 
 
 Index("ix_conversations_awb_status", Conversation.awb, Conversation.status)
+Index("ix_conversations_updated_at", Conversation.updated_at)
+Index("ix_conversations_status_ai_updated", Conversation.status, Conversation.ai_enabled, Conversation.updated_at)
+Index("ix_conversations_outcome", Conversation.outcome)
+Index("ix_messages_conv_created", Message.conversation_id, Message.created_at)
+Index("ix_timeline_awb_occurred", ShipmentTimeline.awb, ShipmentTimeline.occurred_at)
+Index("ix_tms_ops_status_updated", TMSOperation.status, TMSOperation.updated_at)
+Index("ix_shipments_synced_at", Shipment.synced_at)

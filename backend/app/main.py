@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session, selectinload
 
 logging.basicConfig(
@@ -173,93 +173,91 @@ async def eval_send_message(
 # --- Ops Console APIs ---
 @app.get("/api/ops/dashboard/metrics", response_model=DashboardMetricsOut)
 def get_dashboard_metrics(db: Session = Depends(get_db)):
-    cached = get_cached_metrics()
-    if cached is not None:
-        return cached
-
-    total_ndrs = db.query(func.count(NDREvent.id)).scalar() or 0
-    contacted = db.query(func.count(Conversation.conversation_id)).scalar() or 0
-    resolved = db.query(func.count(Conversation.conversation_id)).filter(Conversation.status == "resolved").scalar() or 0
-    rescued = (
-        db.query(func.count(Conversation.conversation_id))
-        .filter(Conversation.outcome.in_(["reattempt", "address_update", "prepaid"]))
-        .scalar()
-        or 0
-    )
-    pending_human = (
-        db.query(func.count(Conversation.conversation_id))
-        .filter(Conversation.status == "pending_ops")
-        .scalar()
-        or 0
-    )
-    opted_out = (
-        db.query(func.count(Conversation.conversation_id))
-        .filter(Conversation.status == "opted_out")
-        .scalar()
-        or 0
-    )
-    total_cost = float(db.query(func.coalesce(func.sum(Conversation.token_cost_inr), 0)).scalar() or 0)
-    rescue_rate = round((rescued / contacted) * 100, 1) if contacted else 0.0
-    cost_per_rescue = round(total_cost / rescued, 2) if rescued else 0.0
-
-    resolved_rows = (
-        db.query(Conversation.created_at, Conversation.resolved_at)
-        .filter(Conversation.resolved_at.isnot(None))
-        .all()
-    )
-    avg_minutes = 0.0
-    if resolved_rows:
-        deltas = [
-            (r.resolved_at - r.created_at).total_seconds() / 60.0
-            for r in resolved_rows
-            if r.resolved_at and r.created_at
-        ]
-        avg_minutes = round(sum(deltas) / len(deltas), 1) if deltas else 0.0
-
-    all_convs = db.query(Conversation).all()
-    rescued_outcomes = {"reattempt", "address_update", "prepaid"}
-    human_takeover_count = sum(1 for c in all_convs if not c.ai_enabled)
-    human_takeover_rate = round((human_takeover_count / contacted) * 100, 1) if contacted else 0.0
-
-    reason_totals: dict[str, int] = {}
-    reason_rescued: dict[str, int] = {}
-    rescued_awbs: list[str] = []
-    for c in all_convs:
-        reason = (c.workflow_state or {}).get("workflow") or "UNKNOWN"
-        reason_totals[reason] = reason_totals.get(reason, 0) + 1
-        if c.outcome in rescued_outcomes:
-            reason_rescued[reason] = reason_rescued.get(reason, 0) + 1
-            rescued_awbs.append(c.awb)
-
-    rescue_rate_by_reason = {
-        reason: round((reason_rescued.get(reason, 0) / total) * 100, 1)
-        for reason, total in reason_totals.items()
-    }
-    cod_value_rescued = 0.0
-    if rescued_awbs:
-        cod_value_rescued = float(
-            db.query(func.coalesce(func.sum(Shipment.cod_amount), 0))
-            .filter(Shipment.awb.in_(rescued_awbs))
-            .scalar()
-            or 0
+    # Single PostgreSQL query computes all dashboard KPIs inside the DB and returns 1 summary row
+    sql = text(
+        """
+        WITH conv_stats AS (
+            SELECT
+                COUNT(*)::int AS contacted,
+                COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved,
+                COUNT(*) FILTER (WHERE outcome IN ('reattempt', 'address_update', 'prepaid'))::int AS rescued,
+                COUNT(*) FILTER (WHERE status = 'pending_ops')::int AS pending_human,
+                COUNT(*) FILTER (WHERE status = 'opted_out')::int AS opted_out,
+                COUNT(*) FILTER (WHERE ai_enabled = FALSE)::int AS human_takeover_count,
+                COALESCE(SUM(token_cost_inr), 0)::float AS total_cost,
+                COALESCE(
+                    AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0)
+                    FILTER (WHERE resolved_at IS NOT NULL AND created_at IS NOT NULL),
+                    0
+                )::float AS avg_minutes
+            FROM conversations
+        ),
+        ndr_stats AS (
+            SELECT COUNT(*)::int AS total_ndrs FROM ndr_events
+        ),
+        cod_stats AS (
+            SELECT COALESCE(SUM(s.cod_amount), 0)::float AS cod_value_rescued
+            FROM shipments s
+            WHERE EXISTS (
+                SELECT 1 FROM conversations c
+                WHERE c.awb = s.awb
+                  AND c.outcome IN ('reattempt', 'address_update', 'prepaid')
+            )
+        ),
+        reason_stats AS (
+            SELECT
+                COALESCE(workflow_state->>'workflow', 'UNKNOWN') AS reason,
+                COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE outcome IN ('reattempt', 'address_update', 'prepaid'))::int AS rescued
+            FROM conversations
+            GROUP BY 1
         )
+        SELECT
+            n.total_ndrs,
+            c.contacted,
+            c.resolved,
+            c.rescued,
+            c.pending_human,
+            c.opted_out,
+            c.human_takeover_count,
+            c.total_cost,
+            c.avg_minutes,
+            cs.cod_value_rescued,
+            COALESCE(
+                (SELECT jsonb_object_agg(
+                    reason,
+                    CASE WHEN total > 0 THEN ROUND((rescued::numeric / total) * 100, 1) ELSE 0 END
+                ) FROM reason_stats),
+                '{}'::jsonb
+            ) AS rescue_rate_by_reason
+        FROM conv_stats c
+        CROSS JOIN ndr_stats n
+        CROSS JOIN cod_stats cs
+        """
+    )
+    row = db.execute(sql).mappings().one()
 
-    result = DashboardMetricsOut(
-        total_ndrs=total_ndrs,
+    contacted = row["contacted"]
+    rescued = row["rescued"]
+    total_cost = float(row["total_cost"] or 0)
+    rescue_rate_by_reason = {
+        k: float(v) for k, v in (row["rescue_rate_by_reason"] or {}).items()
+    }
+
+    return DashboardMetricsOut(
+        total_ndrs=row["total_ndrs"],
         contacted=contacted,
-        resolved=resolved,
+        resolved=row["resolved"],
         rescued=rescued,
-        rescue_rate=rescue_rate,
-        pending_human_review=pending_human,
-        opted_out=opted_out,
-        avg_time_to_resolve_minutes=avg_minutes,
-        cost_per_rescue_inr=cost_per_rescue,
-        human_takeover_rate=human_takeover_rate,
-        cod_value_rescued_inr=round(cod_value_rescued, 2),
+        rescue_rate=round((rescued / contacted) * 100, 1) if contacted else 0.0,
+        pending_human_review=row["pending_human"],
+        opted_out=row["opted_out"],
+        avg_time_to_resolve_minutes=round(float(row["avg_minutes"] or 0), 1),
+        cost_per_rescue_inr=round(total_cost / rescued, 2) if rescued else 0.0,
+        human_takeover_rate=round((row["human_takeover_count"] / contacted) * 100, 1) if contacted else 0.0,
+        cod_value_rescued_inr=round(float(row["cod_value_rescued"] or 0), 2),
         rescue_rate_by_reason=rescue_rate_by_reason,
     )
-    set_cached_metrics(result.model_dump())
-    return result
 
 
 @app.get("/api/ops/shipments", response_model=list[ShipmentOut])
