@@ -302,9 +302,10 @@ async def run_all() -> None:
             AIAnalysisResult(intent="DELIVERY_SLOT_CONFIRMATION", language="en", customer_confirmation=True),
         ]))
         await orch.process_customer_message(db, conv, "tomorrow morning")
+        expected_payload = conv.workflow_state["pending_payload"]
         with (
             patch("app.services.workflow.TMSClient.reattempt", new=AsyncMock(side_effect=RuntimeError("read timeout"))),
-            patch("app.services.workflow.TMSClient.get_shipment", new=AsyncMock(return_value={"awb": conv.awb, "next_attempt": {"date": "2026-12-26", "slot": "morning"}, "timeline": []})),
+            patch("app.services.workflow.TMSClient.get_shipment", new=AsyncMock(return_value={"awb": conv.awb, "next_attempt": {"date": expected_payload["date"], "slot": expected_payload["slot"]}, "timeline": []})),
         ):
             r = await orch.process_customer_message(db, conv, "yes")
         op = db.query(TMSOperation).filter(TMSOperation.awb == conv.awb).first()

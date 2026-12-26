@@ -6,13 +6,18 @@ from app.core.config import settings
 
 logger = logging.getLogger("ndr_rescue.redis")
 
-METRICS_CACHE_KEY = "ndr:dashboard:metrics"
-METRICS_TTL_SECONDS = 300
+METRICS_CACHE_PREFIX = "ndr:dashboard:metrics"
+METRICS_WINDOWS = ("all", "today", "24h", "7d")
+METRICS_TTL_SECONDS = 60
 AI_RETRY_QUEUE_KEY = "ndr:ai:retry_queue"
 
 _redis_client = None
 _local_cache: dict[str, Any] = {}
 _local_retry_queue: list[dict[str, Any]] = []
+
+
+def _metrics_key(window: str = "all") -> str:
+    return f"{METRICS_CACHE_PREFIX}:{window}"
 
 
 def get_redis():
@@ -35,35 +40,40 @@ def get_redis():
         return None
 
 
-def get_cached_metrics() -> dict[str, Any] | None:
+def get_cached_metrics(window: str = "all") -> dict[str, Any] | None:
+    key = _metrics_key(window)
     redis = get_redis()
     if redis is not None:
         try:
-            raw = redis.get(METRICS_CACHE_KEY)
+            raw = redis.get(key)
             if raw:
                 return json.loads(raw) if isinstance(raw, str) else raw
             return None
         except Exception as exc:
             logger.warning("[REDIS] GET metrics failed: %s", exc)
-    return _local_cache.get(METRICS_CACHE_KEY)
+    return _local_cache.get(key)
 
 
-def set_cached_metrics(data: dict[str, Any]) -> None:
-    _local_cache[METRICS_CACHE_KEY] = data
+def set_cached_metrics(data: dict[str, Any], window: str = "all") -> None:
+    key = _metrics_key(window)
+    _local_cache[key] = data
     redis = get_redis()
     if redis is not None:
         try:
-            redis.set(METRICS_CACHE_KEY, json.dumps(data), ex=METRICS_TTL_SECONDS)
+            redis.set(key, json.dumps(data), ex=METRICS_TTL_SECONDS)
         except Exception as exc:
             logger.warning("[REDIS] SET metrics failed: %s", exc)
 
 
 def invalidate_metrics_cache() -> None:
-    _local_cache.pop(METRICS_CACHE_KEY, None)
+    keys = [_metrics_key(w) for w in METRICS_WINDOWS]
+    for k in keys:
+        _local_cache.pop(k, None)
     redis = get_redis()
     if redis is not None:
         try:
-            redis.delete(METRICS_CACHE_KEY)
+            for k in keys:
+                redis.delete(k)
         except Exception as exc:
             logger.warning("[REDIS] DEL metrics failed: %s", exc)
 

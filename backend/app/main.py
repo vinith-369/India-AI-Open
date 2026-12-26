@@ -1,9 +1,10 @@
+import hmac
 import logging
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, text
@@ -16,7 +17,8 @@ logging.basicConfig(
 logger = logging.getLogger("ndr_rescue.api")
 
 from app.core.config import settings
-from app.core.database import Base, engine, get_db
+from app.core.database import Base, SessionLocal, engine, get_db
+from app.core.pii import mask_pii_for_logs
 from app.core.redis_client import (
     get_ai_retry_queue_depth,
     get_cached_metrics,
@@ -40,7 +42,6 @@ from app.schemas.api import (
     ConversationOut,
     DashboardInsightsOut,
     DashboardMetricsOut,
-    EvalCreateConversationRequest,
     OpsReplyRequest,
     SendMessageRequest,
     ShipmentOut,
@@ -49,10 +50,15 @@ from app.schemas.api import (
 from app.services.ai_service import GeminiAPIExhaustedError
 from app.services.ingestion import poll_open_ndrs, upsert_ndr_event
 from app.services.scheduler import start_scheduler, stop_scheduler
-from app.services.tms_client import TMSClient
+from app.services.tms_client import TMSClient, close_shared_http_clients
 from app.services.workflow import WorkflowOrchestrator
 
 orchestrator = WorkflowOrchestrator()
+
+QUOTA_EXHAUSTED_REPLY = (
+    "Our automated assistant is temporarily busy due to high demand. "
+    "Your message has been saved and our team will get back to you shortly."
+)
 
 
 @asynccontextmanager
@@ -63,19 +69,21 @@ async def lifespan(_: FastAPI):
             await TMSClient().register_webhook(settings.public_webhook_url)
             logger.info("[WEBHOOK] Registered TMS webhook at %s", settings.public_webhook_url)
         except Exception as exc:
-            logger.warning("[WEBHOOK] Failed to register TMS webhook: %s", exc)
+            logger.warning("[WEBHOOK] Failed to register TMS webhook: %s", mask_pii_for_logs(str(exc)))
     if settings.enable_scheduler:
         start_scheduler()
     yield
     stop_scheduler()
+    await close_shared_http_clients()
 
 
-app = FastAPI(title="Dellivery NDR Rescue API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Dellivery NDR Rescue API", version="1.1.0", lifespan=lifespan)
 
+_cors_origins = settings.cors_origin_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -83,16 +91,16 @@ app.add_middleware(
 
 @app.exception_handler(GeminiAPIExhaustedError)
 async def gemini_exhausted_handler(_: Request, exc: GeminiAPIExhaustedError):
-    logger.error("[AI] %s", exc)
-    return JSONResponse(status_code=503, content={"detail": str(exc)})
+    logger.error("[AI] %s", mask_pii_for_logs(str(exc)))
+    return JSONResponse(status_code=503, content={"detail": QUOTA_EXHAUSTED_REPLY})
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.exception("[ERROR] Unhandled exception on %s %s: %s", request.method, request.url.path, exc)
+    logger.exception("[ERROR] Unhandled exception on %s %s: %s", request.method, request.url.path, mask_pii_for_logs(str(exc)))
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal error: {str(exc)}"},
+        content={"detail": "Internal server error. Please try again later."},
     )
 
 
@@ -140,7 +148,7 @@ async def eval_create_conversation(body: dict, db: Session = Depends(get_db)):
             if items:
                 upsert_ndr_event(db, items[0], tms_api_key=tms_api_key)
         except Exception as exc:
-            logger.warning("[EVAL] Failed to fetch NDR for AWB=%s from TMS: %s", awb, exc)
+            logger.warning("[EVAL] Failed to fetch NDR for AWB=%s from TMS: %s", awb, mask_pii_for_logs(str(exc)))
 
     conv = (
         db.query(Conversation)
@@ -156,15 +164,16 @@ async def eval_create_conversation(body: dict, db: Session = Depends(get_db)):
         db.commit()
 
     invalidate_metrics_cache()
-    msgs = (
+    # Return only the initial outbound greeting (never dump later multi-turn AI messages on replay)
+    first_ai_msg = (
         db.query(Message)
         .filter(Message.conversation_id == conv.conversation_id, Message.sender == "ai")
         .order_by(Message.created_at.asc())
-        .all()
+        .first()
     )
     return {
         "conversation_id": str(conv.conversation_id),
-        "messages": [{"text": m.message_text} for m in msgs],
+        "messages": [{"text": first_ai_msg.message_text}] if first_ai_msg else [],
     }
 
 
@@ -178,11 +187,15 @@ async def eval_send_message(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    text = body.get("text") if body.get("text") is not None else body.get("message", "")
-    if not str(text).strip():
+    msg_text = body.get("text") if body.get("text") is not None else body.get("message", "")
+    if not str(msg_text).strip():
         raise HTTPException(status_code=400, detail="text is required")
 
-    res = await orchestrator.process_customer_message(db, conv, str(text))
+    try:
+        res = await orchestrator.process_customer_message(db, conv, str(msg_text))
+    except GeminiAPIExhaustedError as exc:
+        logger.error("[EVAL] AI exhausted on conv=%s: %s", conv.conversation_id, mask_pii_for_logs(str(exc)))
+        return {"messages": [{"text": QUOTA_EXHAUSTED_REPLY}]}
     invalidate_metrics_cache()
     reply = res.get("reply")
     return {"messages": [{"text": reply}] if reply else []}
@@ -194,7 +207,6 @@ RTO_COST_MIDPOINT_INR = 175.0
 def _window_cutoff(window: str) -> datetime | None:
     now = datetime.now(timezone.utc)
     if window == "today":
-        # IST midnight (UTC+05:30)
         ist_now = now + timedelta(hours=5, minutes=30)
         ist_midnight = ist_now.replace(hour=0, minute=0, second=0, microsecond=0)
         return ist_midnight - timedelta(hours=5, minutes=30)
@@ -252,7 +264,6 @@ def compute_dashboard_insights(db: Session, window: str = "all") -> DashboardIns
                 esc = "human_takeover"
             escalation_breakdown[esc] = escalation_breakdown.get(esc, 0) + 1
 
-    # Count customer messages per conversation (scoped to window's conversations)
     cust_msg_q = db.query(Message.conversation_id, func.count(Message.message_id), func.max(Message.created_at)).filter(
         Message.sender == "customer"
     )
@@ -265,7 +276,6 @@ def compute_dashboard_insights(db: Session, window: str = "all") -> DashboardIns
     resolved_turns = [cust_turns_by_conv.get(cid, 0) for cid in resolved_ids]
     avg_turns = round(sum(resolved_turns) / len(resolved_turns), 2) if resolved_turns else 0.0
 
-    # Reminder lift (customers who replied after their 3h reminder was sent)
     rem_q = db.query(ReminderJob.conversation_id, ReminderJob.sent_at).filter(ReminderJob.sent_at.is_not(None))
     if cutoff is not None and conv_ids:
         rem_q = rem_q.filter(ReminderJob.conversation_id.in_(conv_ids))
@@ -277,7 +287,6 @@ def compute_dashboard_insights(db: Session, window: str = "all") -> DashboardIns
         if last_ct is not None and sent_at is not None and last_ct > sent_at:
             replied_after_reminder += 1
 
-    # TMS write success & unconfirmed count
     op_q = db.query(TMSOperation.status, func.count(TMSOperation.id))
     if cutoff is not None and conv_ids:
         op_q = op_q.filter(TMSOperation.conversation_id.in_(conv_ids))
@@ -287,7 +296,6 @@ def compute_dashboard_insights(db: Session, window: str = "all") -> DashboardIns
     success_ops = op_counts.get("success", 0)
     unknown_ops = op_counts.get("unknown", 0)
 
-    # Rescue by brand (joined with brand_configs active flag)
     awb_list = {c.awb for c in convs}
     ship_rows = (
         db.query(Shipment.awb, Shipment.brand).filter(Shipment.awb.in_(awb_list)).all() if awb_list else []
@@ -338,89 +346,155 @@ def compute_dashboard_insights(db: Session, window: str = "all") -> DashboardIns
     )
 
 
+def _compute_metrics_portable(db: Session, cutoff: datetime | None) -> dict:
+    """DB-agnostic metrics computation used on SQLite (mirrors the Postgres CTE query)."""
+    conv_q = db.query(Conversation)
+    ndr_q = db.query(func.count(NDREvent.id))
+    if cutoff is not None:
+        conv_q = conv_q.filter(Conversation.created_at >= cutoff)
+        ndr_q = ndr_q.filter(NDREvent.attempted_at >= cutoff)
+    convs = conv_q.all()
+    total_ndrs = int(ndr_q.scalar() or 0)
+
+    contacted = len(convs)
+    resolved = sum(1 for c in convs if c.status == "resolved")
+    rescued_awbs = {c.awb for c in convs if c.outcome in {"reattempt", "address_update", "prepaid"}}
+    rescued = sum(1 for c in convs if c.outcome in {"reattempt", "address_update", "prepaid"})
+    pending_human = sum(1 for c in convs if c.status == "pending_ops")
+    opted_out = sum(1 for c in convs if c.status == "opted_out")
+    human_takeover_count = sum(1 for c in convs if not c.ai_enabled)
+    total_cost = sum(float(c.token_cost_inr or 0) for c in convs)
+
+    durations_min: list[float] = []
+    reason_totals: dict[str, list[int]] = {}
+    for c in convs:
+        if c.resolved_at and c.created_at:
+            r_at = c.resolved_at if c.resolved_at.tzinfo else c.resolved_at.replace(tzinfo=timezone.utc)
+            c_at = c.created_at if c.created_at.tzinfo else c.created_at.replace(tzinfo=timezone.utc)
+            durations_min.append(max(0.0, (r_at - c_at).total_seconds() / 60.0))
+        reason = (c.workflow_state or {}).get("workflow") or "UNKNOWN"
+        pair = reason_totals.setdefault(reason, [0, 0])
+        pair[0] += 1
+        if c.outcome in {"reattempt", "address_update", "prepaid"}:
+            pair[1] += 1
+
+    avg_minutes = sum(durations_min) / len(durations_min) if durations_min else 0.0
+    cod_value_rescued = 0.0
+    if rescued_awbs:
+        cod_sum = db.query(func.coalesce(func.sum(Shipment.cod_amount), 0)).filter(Shipment.awb.in_(rescued_awbs)).scalar()
+        cod_value_rescued = float(cod_sum or 0)
+
+    rescue_rate_by_reason = {
+        k: round((r / t) * 100, 1) if t else 0.0 for k, (t, r) in reason_totals.items()
+    }
+    return {
+        "total_ndrs": total_ndrs,
+        "contacted": contacted,
+        "resolved": resolved,
+        "rescued": rescued,
+        "pending_human": pending_human,
+        "opted_out": opted_out,
+        "human_takeover_count": human_takeover_count,
+        "total_cost": total_cost,
+        "avg_minutes": avg_minutes,
+        "cod_value_rescued": cod_value_rescued,
+        "rescue_rate_by_reason": rescue_rate_by_reason,
+    }
+
+
 # --- Ops Console APIs ---
 @app.get("/api/ops/dashboard/metrics", response_model=DashboardMetricsOut)
 def get_dashboard_metrics(window: str = "all", db: Session = Depends(get_db)):
     if window not in {"all", "today", "24h", "7d"}:
         window = "all"
+
+    cached = get_cached_metrics(window)
+    if cached is not None:
+        return DashboardMetricsOut.model_validate(cached)
+
     cutoff = _window_cutoff(window)
-    # Single PostgreSQL query computes all dashboard KPIs inside the DB and returns 1 summary row
-    sql = text(
-        """
-        WITH conv_stats AS (
-            SELECT
-                COUNT(*)::int AS contacted,
-                COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved,
-                COUNT(*) FILTER (WHERE outcome IN ('reattempt', 'address_update', 'prepaid'))::int AS rescued,
-                COUNT(*) FILTER (WHERE status = 'pending_ops')::int AS pending_human,
-                COUNT(*) FILTER (WHERE status = 'opted_out')::int AS opted_out,
-                COUNT(*) FILTER (WHERE ai_enabled = FALSE)::int AS human_takeover_count,
-                COALESCE(SUM(token_cost_inr), 0)::float AS total_cost,
-                COALESCE(
-                    AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0)
-                    FILTER (WHERE resolved_at IS NOT NULL AND created_at IS NOT NULL),
-                    0
-                )::float AS avg_minutes
-            FROM conversations
-            WHERE (CAST(:cutoff AS timestamptz) IS NULL OR created_at >= CAST(:cutoff AS timestamptz))
-        ),
-        ndr_stats AS (
-            SELECT COUNT(*)::int AS total_ndrs
-            FROM ndr_events
-            WHERE (CAST(:cutoff AS timestamptz) IS NULL OR attempted_at >= CAST(:cutoff AS timestamptz))
-        ),
-        cod_stats AS (
-            SELECT COALESCE(SUM(s.cod_amount), 0)::float AS cod_value_rescued
-            FROM shipments s
-            WHERE EXISTS (
-                SELECT 1 FROM conversations c
-                WHERE c.awb = s.awb
-                  AND c.outcome IN ('reattempt', 'address_update', 'prepaid')
-                  AND (CAST(:cutoff AS timestamptz) IS NULL OR c.created_at >= CAST(:cutoff AS timestamptz))
+    dialect = db.bind.dialect.name if db.bind is not None else "sqlite"
+
+    if dialect == "postgresql":
+        sql = text(
+            """
+            WITH conv_stats AS (
+                SELECT
+                    COUNT(*)::int AS contacted,
+                    COUNT(*) FILTER (WHERE status = 'resolved')::int AS resolved,
+                    COUNT(*) FILTER (WHERE outcome IN ('reattempt', 'address_update', 'prepaid'))::int AS rescued,
+                    COUNT(*) FILTER (WHERE status = 'pending_ops')::int AS pending_human,
+                    COUNT(*) FILTER (WHERE status = 'opted_out')::int AS opted_out,
+                    COUNT(*) FILTER (WHERE ai_enabled = FALSE)::int AS human_takeover_count,
+                    COALESCE(SUM(token_cost_inr), 0)::float AS total_cost,
+                    COALESCE(
+                        AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0)
+                        FILTER (WHERE resolved_at IS NOT NULL AND created_at IS NOT NULL),
+                        0
+                    )::float AS avg_minutes
+                FROM conversations
+                WHERE (CAST(:cutoff AS timestamptz) IS NULL OR created_at >= CAST(:cutoff AS timestamptz))
+            ),
+            ndr_stats AS (
+                SELECT COUNT(*)::int AS total_ndrs
+                FROM ndr_events
+                WHERE (CAST(:cutoff AS timestamptz) IS NULL OR attempted_at >= CAST(:cutoff AS timestamptz))
+            ),
+            cod_stats AS (
+                SELECT COALESCE(SUM(s.cod_amount), 0)::float AS cod_value_rescued
+                FROM shipments s
+                WHERE EXISTS (
+                    SELECT 1 FROM conversations c
+                    WHERE c.awb = s.awb
+                      AND c.outcome IN ('reattempt', 'address_update', 'prepaid')
+                      AND (CAST(:cutoff AS timestamptz) IS NULL OR c.created_at >= CAST(:cutoff AS timestamptz))
+                )
+            ),
+            reason_stats AS (
+                SELECT
+                    COALESCE(workflow_state->>'workflow', 'UNKNOWN') AS reason,
+                    COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE outcome IN ('reattempt', 'address_update', 'prepaid'))::int AS rescued
+                FROM conversations
+                WHERE (CAST(:cutoff AS timestamptz) IS NULL OR created_at >= CAST(:cutoff AS timestamptz))
+                GROUP BY 1
             )
-        ),
-        reason_stats AS (
             SELECT
-                COALESCE(workflow_state->>'workflow', 'UNKNOWN') AS reason,
-                COUNT(*)::int AS total,
-                COUNT(*) FILTER (WHERE outcome IN ('reattempt', 'address_update', 'prepaid'))::int AS rescued
-            FROM conversations
-            WHERE (CAST(:cutoff AS timestamptz) IS NULL OR created_at >= CAST(:cutoff AS timestamptz))
-            GROUP BY 1
+                n.total_ndrs,
+                c.contacted,
+                c.resolved,
+                c.rescued,
+                c.pending_human,
+                c.opted_out,
+                c.human_takeover_count,
+                c.total_cost,
+                c.avg_minutes,
+                cs.cod_value_rescued,
+                COALESCE(
+                    (SELECT jsonb_object_agg(
+                        reason,
+                        CASE WHEN total > 0 THEN ROUND((rescued::numeric / total) * 100, 1) ELSE 0 END
+                    ) FROM reason_stats),
+                    '{}'::jsonb
+                ) AS rescue_rate_by_reason
+            FROM conv_stats c
+            CROSS JOIN ndr_stats n
+            CROSS JOIN cod_stats cs
+            """
         )
-        SELECT
-            n.total_ndrs,
-            c.contacted,
-            c.resolved,
-            c.rescued,
-            c.pending_human,
-            c.opted_out,
-            c.human_takeover_count,
-            c.total_cost,
-            c.avg_minutes,
-            cs.cod_value_rescued,
-            COALESCE(
-                (SELECT jsonb_object_agg(
-                    reason,
-                    CASE WHEN total > 0 THEN ROUND((rescued::numeric / total) * 100, 1) ELSE 0 END
-                ) FROM reason_stats),
-                '{}'::jsonb
-            ) AS rescue_rate_by_reason
-        FROM conv_stats c
-        CROSS JOIN ndr_stats n
-        CROSS JOIN cod_stats cs
-        """
-    )
-    row = db.execute(sql, {"cutoff": cutoff}).mappings().one()
+        raw_row = db.execute(sql, {"cutoff": cutoff}).mappings().one()
+        row = {
+            **dict(raw_row),
+            "rescue_rate_by_reason": {k: float(v) for k, v in (raw_row["rescue_rate_by_reason"] or {}).items()},
+        }
+    else:
+        row = _compute_metrics_portable(db, cutoff)
 
     contacted = row["contacted"]
     rescued = row["rescued"]
     total_cost = float(row["total_cost"] or 0)
-    rescue_rate_by_reason = {
-        k: float(v) for k, v in (row["rescue_rate_by_reason"] or {}).items()
-    }
 
-    return DashboardMetricsOut(
+    metrics = DashboardMetricsOut(
         total_ndrs=row["total_ndrs"],
         contacted=contacted,
         resolved=row["resolved"],
@@ -432,9 +506,11 @@ def get_dashboard_metrics(window: str = "all", db: Session = Depends(get_db)):
         cost_per_rescue_inr=round(total_cost / rescued, 2) if rescued else 0.0,
         human_takeover_rate=round((row["human_takeover_count"] / contacted) * 100, 1) if contacted else 0.0,
         cod_value_rescued_inr=round(float(row["cod_value_rescued"] or 0), 2),
-        rescue_rate_by_reason=rescue_rate_by_reason,
+        rescue_rate_by_reason=row["rescue_rate_by_reason"],
         insights=compute_dashboard_insights(db, window=window),
     )
+    set_cached_metrics(metrics.model_dump(), window=window)
+    return metrics
 
 
 @app.get("/api/ops/shipments", response_model=list[ShipmentOut])
@@ -481,8 +557,19 @@ def ops_takeover(conversation_id: uuid.UUID, db: Session = Depends(get_db)):
     conv = db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.status == "opted_out":
+        raise HTTPException(status_code=400, detail="Cannot take over an opted-out conversation")
     conv.ai_enabled = False
     conv.status = "pending_ops"
+    conv.updated_at = datetime.now(timezone.utc)
+    db.add(
+        ShipmentTimeline(
+            awb=conv.awb,
+            conversation_id=conv.conversation_id,
+            event_type="OPS_TAKEOVER",
+            description="Operations executive took over conversation; AI paused",
+        )
+    )
     db.commit()
     invalidate_metrics_cache()
     return {"status": "ok", "ai_enabled": False}
@@ -493,10 +580,19 @@ def ops_resume(conversation_id: uuid.UUID, db: Session = Depends(get_db)):
     conv = db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    if conv.status == "opted_out":
-        raise HTTPException(status_code=400, detail="Cannot resume an opted-out conversation")
+    if conv.status in {"opted_out", "resolved", "closed"}:
+        raise HTTPException(status_code=400, detail=f"Cannot resume a {conv.status} conversation")
     conv.ai_enabled = True
     conv.status = "waiting_customer"
+    conv.updated_at = datetime.now(timezone.utc)
+    db.add(
+        ShipmentTimeline(
+            awb=conv.awb,
+            conversation_id=conv.conversation_id,
+            event_type="OPS_RESUME",
+            description="Operations executive resumed AI automation",
+        )
+    )
     db.commit()
     invalidate_metrics_cache()
     return {"status": "ok", "ai_enabled": True}
@@ -507,6 +603,11 @@ def ops_reply(conversation_id: uuid.UUID, body: OpsReplyRequest, db: Session = D
     conv = db.get(Conversation, conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv.status == "opted_out":
+        raise HTTPException(
+            status_code=400,
+            detail="Customer opted out via STOP. Sending messages to opted-out customers is prohibited.",
+        )
     msg = Message(
         conversation_id=conv.conversation_id,
         sender="ops",
@@ -515,6 +616,14 @@ def ops_reply(conversation_id: uuid.UUID, body: OpsReplyRequest, db: Session = D
     )
     conv.updated_at = datetime.now(timezone.utc)
     db.add(msg)
+    db.add(
+        ShipmentTimeline(
+            awb=conv.awb,
+            conversation_id=conv.conversation_id,
+            event_type="OPS_REPLY",
+            description="Operations executive sent a manual reply",
+        )
+    )
     db.commit()
     return {"status": "ok", "message_id": str(msg.message_id)}
 
@@ -551,25 +660,58 @@ def update_brand_config(brand: str, body: BrandConfigUpdate, db: Session = Depen
         bc.active = body.active
     db.commit()
     db.refresh(bc)
+    invalidate_metrics_cache()
     return bc
 
 
-@app.post("/api/ops/sync")
-async def trigger_tms_sync(start_page: int = 1, max_pages: int | None = None, db: Session = Depends(get_db)):
+async def _run_sync_background(start_page: int, max_pages: int | None, incremental: bool) -> None:
+    db = SessionLocal()
     try:
-        result = await poll_open_ndrs(db, start_page=start_page, max_pages=max_pages)
+        await poll_open_ndrs(db, start_page=start_page, max_pages=max_pages, incremental=incremental)
+        invalidate_metrics_cache()
+    except Exception as exc:
+        logger.exception("[SYNC] Background sync failed: %s", mask_pii_for_logs(str(exc)))
+    finally:
+        db.close()
+
+
+@app.post("/api/ops/sync")
+async def trigger_tms_sync(
+    background_tasks: BackgroundTasks,
+    start_page: int = 1,
+    max_pages: int | None = None,
+    incremental: bool = True,
+    background: bool = False,
+    db: Session = Depends(get_db),
+):
+    if background:
+        background_tasks.add_task(_run_sync_background, start_page, max_pages, incremental)
+        return {"status": "accepted", "mode": "background", "incremental": incremental}
+    try:
+        result = await poll_open_ndrs(db, start_page=start_page, max_pages=max_pages, incremental=incremental)
         invalidate_metrics_cache()
         return {"status": "ok", **result}
     except Exception as exc:
-        logger.exception("[SYNC] Failed to sync TMS NDRs: %s", exc)
-        raise HTTPException(status_code=502, detail=f"TMS sync failed: {exc}")
+        logger.exception("[SYNC] Failed to sync TMS NDRs: %s", mask_pii_for_logs(str(exc)))
+        raise HTTPException(status_code=502, detail="TMS sync failed. Check server logs for details.")
 
 
 # --- Webhook API ---
 @app.post("/api/webhooks/tms")
-def tms_webhook(payload: dict, db: Session = Depends(get_db)):
+def tms_webhook(request: Request, payload: dict, db: Session = Depends(get_db)):
+    if settings.tms_webhook_secret:
+        provided = (
+            request.headers.get("X-Webhook-Secret")
+            or request.headers.get("X-TMS-Webhook-Secret")
+            or request.query_params.get("secret")
+            or ""
+        )
+        if not hmac.compare_digest(provided, settings.tms_webhook_secret):
+            raise HTTPException(status_code=401, detail="Invalid webhook secret")
     data = payload.get("data", payload)
     created = False
     if "awb" in data and "reason_code" in data:
         created = upsert_ndr_event(db, data)
+        if created:
+            invalidate_metrics_cache()
     return {"received": True, "created": created}

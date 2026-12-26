@@ -2,6 +2,7 @@ from collections.abc import Generator
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from app.core.config import settings
 
@@ -13,6 +14,8 @@ connect_args = {}
 engine_kwargs = {"pool_pre_ping": True, "future": True}
 if database_url.startswith("sqlite"):
     connect_args["check_same_thread"] = False
+    if database_url == "sqlite:///:memory:":
+        engine_kwargs["poolclass"] = StaticPool
 else:
     # Keep total client connections below Supabase Session Pooler's 15-client cap
     # and recycle idle connections before SSL drops.

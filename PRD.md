@@ -1,13 +1,13 @@
 # Dellivery NDR Rescue
 ## Product Requirements Document (PRD)
 
-**Version:** 1.1  
+**Version:** 1.2  
 **Project:** Dellivery – Delivery NDR Rescue  
 **Document type:** Product + Engineering Specification  
 **Target:** Five-day pilot  
 **Primary objective:** Automatically recover failed deliveries through intelligent customer conversations and TMS updates.
 
-Version 1.1 locks the product decisions in section 1.4. Where this version and an older paragraph disagree, section 1.4 and the updated sections below win.
+Version 1.2 reflects the hardened pilot implementation (see Section 1.4 and Section 1.5). Where this version and an older paragraph disagree, Sections 1.4 and 1.5 win.
 
 ---
 
@@ -97,6 +97,22 @@ These decisions override earlier drafts and the sample-conversation gold file wh
 **Reopening.** One active recovery conversation per AWB. A later NDR on the same AWB stays closed until ops reopens it.
 
 **Gemini quota.** Store 10 or more keys and rotate them in order. On a quota error, use the next key. After the last key fails, try key 1 again. If it has recharged, use it and continue down the list. If it is still limited, tell the customer that the Gemini API quota is exhausted and that we will get back to them, and do not write to the TMS. Do not block the HTTP request waiting for recharge. The next request starts at key 1. If that call works, keep using that key until it limits, then move to the next. If key 1 is still limited, wait until it recharges and continue from key 1. Show the exhausted state in the Ops Console.
+
+## 1.5 Hardened Pilot Implementation (v1.2 Sync)
+
+The implemented pilot enforces the following exact product behaviors (superseding any earlier draft wording below):
+
+1. **No fabricated delivery data.** If a customer specifies a date without a slot, the agent stores `partial_date` and explicitly asks for morning, afternoon, or evening (never defaults to `"morning"`). If an address lacks a landmark, the agent stores `partial_address` and explicitly asks for a nearby landmark (never inserts `"Near landmark"`). Bad-pincode follow-ups preserve previously provided `line1` and `landmark`.
+2. **Fail-closed pincode verification.** Unserviceable pincodes are rejected in `en`/`hinglish`/`hi`/`ta`. If `GET /v1/pincodes/{pincode}` fails during a TMS outage, the agent does not accept the unverified pincode; it logs `PINCODE_CHECK_UNAVAILABLE` and escalates to `pending_ops`.
+3. **Refusal & cancellation routing.** `NOT_MY_ORDER`, `CUSTOMER_REFUSAL`, and `CUSTOMER_NOT_INTERESTED` (when not rejecting a pending confirmation) all ask for explicit RTO confirmation before writing `POST /v1/shipments/{awb}/rto`.
+4. **Native Hindi and Tamil script everywhere.** All orchestrator replies (including rejection follow-ups, missing slot/landmark prompts, unserviceable pincode, pincode outage, address/prepaid confirmation, and reconciliation updates) return native Devanagari (`hi`) or Tamil (`ta`) script when matched.
+5. **Strict STOP enforcement.** `STOP` blocks both AI automation and manual ops replies (`POST /api/ops/conversations/{id}/reply`, `/takeover`, and `/resume` return HTTP `400`), disables chat composers in the UI, and logs `OPT_OUT` (TMS confirmed) or `OPT_OUT_TMS_PENDING` (local opt-out awaiting reconciliation). `ops_resume` also blocks `resolved` and `closed` conversations.
+6. **Unconfirmed TMS writes pause AI.** If a TMS write fails and cannot be reconciled via payload-aware `shipment_matches_write()`, the thread moves to `pending_ops` with `ai_enabled=false` so follow-up messages cannot trigger duplicate writes.
+7. **Single reminder & optional escalation.** One localized reminder is sent after the brand's `reminder_minutes` (default `180` min = 3 hours) and logged as `REMINDER_SENT` in `shipment_timeline`. Threads stay open for replies by default (`REMINDER_AUTO_ESCALATE_MINUTES=0`); setting a positive value auto-escalates silent threads to `pending_ops` (`NO_REPLY_ESCALATED`).
+8. **Full per-shipment timeline.** Logs `NDR_CREATED`, `NDR_CREATED_BRAND_PAUSED`, `REMINDER_SENT`, `NO_REPLY_ESCALATED`, `OPS_TAKEOVER`, `OPS_RESUME`, `OPS_REPLY`, `DISCOUNT_REFUSED`, `REFUND_REFUSED`, `BRAND_ACTION_REJECTED`, `DATE_REJECTED`, `PINCODE_REJECTED`, `PINCODE_CHECK_UNAVAILABLE`, `OFF_TOPIC_REDIRECT`, `OFF_TOPIC_ESCALATED`, `OPT_OUT` / `OPT_OUT_TMS_PENDING`, `ESCALATED_ABUSE`, `ESCALATED_AI_RETRY_EXHAUSTED`, `TMS_*`, `TMS_*_PENDING`, and `TMS_*_RECONCILED`.
+9. **Ops console live metrics & controls.** Displays `Contacted / Resolved`, `Avg time to resolve`, `Rescue rate`, `COD value rescued`, `RTO cost avoided`, `AI cost per rescue`, `AI-only resolution`, `Human takeover`, `TMS write success`, and `RTO rate` with toggleable 15s live polling. Quality & Health clearly labels whether `eval_results.json` is an offline baseline or live Gemini run.
+10. **PII & security hardening.** Phone numbers (plain, `+91`, spaced, dashed, dotted, parenthesized), emails, and API/TMS keys are masked before LLM prompts; stored addresses in `pending_payload` and prior confirmation turns are stripped/redacted from LLM prompts; pincodes are redacted in logs; `ENABLE_EVAL_API` defaults to `false`; optional `TMS_WEBHOOK_SECRET` validates `POST /api/webhooks/tms`.
+11. **Eval hook behavior.** `POST /api/eval/conversations` returns only the initial greeting message on replay. `POST /api/eval/conversations/{id}/messages` returns a graceful busy/saved fallback message if all Gemini keys/models are exhausted.
 
 ---
 

@@ -42,10 +42,13 @@ The sandbox does not report whether the next attempt was delivered. Re-attempt s
 - Collect a slot (today to +3 days IST, no Sunday, morning / afternoon / evening), or an address with landmark and a pincode the TMS serves, or prepaid. Confirm, then write.
 - Explicit "I never ordered this, cancel it" plus confirmation → RTO. Unsure cases go to ops. Abuse: one polite close, an ops contact, no TMS write. Off-topic: one redirect, then ops. Discount or refund: refuse, then offer re-attempt or return. No money off, no free delivery.
 - Address correction completes with a confirmed `address_update` write only, matching the problem statement and sample address conversations. Do not ask for a slot or write an extra re-attempt.
-- One localized reminder (`en`/`hinglish`/`hi`/`ta`), 3 hours (180 min, configurable per brand) after silence, leaving the thread open for replies (no auto human takeover).
-- STOP calls the TMS opt-out and stops all automation, even if that call fails locally first.
-- Ops console: filters, thread, timeline, takeover and resume, the metrics above (no charts).
-- TMS client: pagination, rate limit, backoff on 500s and 429s, one idempotency key per logical write, reconcile when the response is lost.
+- One localized reminder (`en`/`hinglish`/`hi`/`ta`), 3 hours (180 min, configurable per brand) after silence, leaving the thread open for replies by default (`REMINDER_AUTO_ESCALATE_MINUTES=0`; can be set positive to auto-escalate silent threads to `pending_ops`).
+- STOP calls the TMS opt-out and stops all automation and manual ops replies (`400`), even if that call fails locally first (`OPT_OUT_TMS_PENDING` reconciled in background).
+- Ops console: live polling (15s toggle), filters, thread, full timeline (including reminders, ops actions, policy refusals, and pincode/date rejections), takeover and resume (locked on `opted_out`/`resolved`/`closed`), and the metrics above including `Contacted / Resolved` and `Avg time to resolve`.
+- TMS client: pagination, pooled HTTP client, rate limit, safe `Retry-After` (seconds + HTTP-date), backoff on 500s and 429s, one idempotency key per logical write, payload-aware reconciliation when the response is lost.
+- Fail-closed pincode serviceability check (`PINCODE_CHECK_UNAVAILABLE` hands to ops rather than accepting an unverified pincode) and explicit collection of missing slots and landmarks (never fabricates `"morning"` or `"Near landmark"`).
+- Explicit cancellation/refusal (`NOT_MY_ORDER`, `CUSTOMER_REFUSAL`, `CUSTOMER_NOT_INTERESTED`) asks for confirmation before marking RTO.
+- Off-topic messages get one redirect, then escalate to ops on the second consecutive unclear turn.
 - Brand config that the agent reads: greeting, languages, allowed actions. Eval harness on the 300 samples, plus ₹ per rescue.
 - Do not ask a language question at start when `preferred_language` is missing. Start the workflow immediately, detect the language from the customer's message, and reply in their language.
 
@@ -61,7 +64,7 @@ Real WhatsApp, SMS, and outbound voice. Payment capture, refunds, discounts, cou
 | Address flow writes an unexpected extra TMS action | Complete the workflow on confirmed `address_update` only, matching the problem statement and gold file |
 | Language menu blocks or eats the first answer | Do not ask a language question at start; detect language from each message and reply in it |
 | Hindi or Tamil reply comes back in Roman letters | Reply in the script the customer used. That is also the bonus |
-| Phone or address lands in Gemini or logs | Mask phone numbers. Send the model only the fields it must extract. Keep TMS keys off the client and out of logs |
+| Phone or address lands in Gemini or logs | Mask phones (all formats), emails, and keys. Strip `pending_payload` and stored addresses from LLM `workflow_state` and prior turns. Mask pincodes in logs. Keep TMS keys off the client and out of logs |
 | Agent offers 10% off to save an RTO | Refusal is a fixed policy. The model cannot call TMS tools |
 | Brand config is a table nothing reads | The workflow checks allowed actions and greeting before it speaks or writes |
 | All Gemini keys are out of quota | Rotate keys. Tell the customer we will return. Do not invent a TMS success |

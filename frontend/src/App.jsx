@@ -35,6 +35,17 @@ function statusLabel(conv) {
   return "Waiting";
 }
 
+function formatDurationMinutes(minutes) {
+  if (minutes === null || minutes === undefined || Number.isNaN(Number(minutes)) || Number(minutes) <= 0) {
+    return "—";
+  }
+  const m = Number(minutes);
+  if (m < 60) return `${m.toFixed(1)}m`;
+  const hrs = Math.floor(m / 60);
+  const rem = Math.round(m % 60);
+  return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
+}
+
 function InfoTip({ text, align = "center" }) {
   return (
     <span
@@ -79,6 +90,7 @@ export default function App() {
   const [timeWindow, setTimeWindow] = useState("all");
   const [pendingOps, setPendingOps] = useState([]);
   const [escFilter, setEscFilter] = useState("all");
+  const [livePoll, setLivePoll] = useState(true);
 
   // Brand settings state (G2)
   const [brands, setBrands] = useState([]);
@@ -184,6 +196,16 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
   }, [reasonFilter, statusFilter, takeoverOnly, timeWindow]);
 
   useEffect(() => {
+    if (!livePoll) return;
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        refresh(timeWindow);
+      }
+    }, 15000);
+    return () => clearInterval(id);
+  }, [livePoll, reasonFilter, statusFilter, takeoverOnly, timeWindow]);
+
+  useEffect(() => {
     if (!selected?.conversation_id) {
       setTimeline([]);
       return;
@@ -213,7 +235,7 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
     setError("");
     setNotice("Syncing all open NDR pages from TMS sandbox until next_page is null...");
     try {
-      const data = await apiFetch("/api/ops/sync?start_page=1", { method: "POST" });
+      const data = await apiFetch("/api/ops/sync?start_page=1&incremental=true&background=false", { method: "POST" });
       setNotice(`Synced ${data.pages_fetched} pages (${data.total_seen} seen, ${data.new_ndr_events} new).`);
       await refresh();
     } catch (err) {
@@ -411,9 +433,18 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
             Quality &amp; health
           </button>
         </nav>
-        <div className="sidebar-footer">
-          <span className="live-dot" />
-          <span>Auto-sync active (every 2m)</span>
+        <div className="sidebar-footer" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span className="live-dot" style={{ opacity: livePoll ? 1 : 0.35 }} />
+            <span>{livePoll ? "Live polling (15s)" : "Live polling paused"}</span>
+          </div>
+          <button
+            className="btn sm"
+            style={{ width: "fit-content", background: "rgba(255,255,255,0.08)", color: "#e6f4f2", borderColor: "rgba(255,255,255,0.2)" }}
+            onClick={() => setLivePoll((v) => !v)}
+          >
+            {livePoll ? "Pause live" : "Resume live"}
+          </button>
         </div>
       </aside>
 
@@ -450,7 +481,7 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
               </div>
             </div>
 
-            <div className="kpi-grid">
+            <div className="kpi-grid cols-5">
               <div className="kpi-card">
                 <div className="kpi-label">
                   Rescue rate (north star)
@@ -468,6 +499,22 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
                 </div>
                 <div className="kpi-value">₹{(metrics?.cod_value_rescued_inr ?? 0).toLocaleString("en-IN")}</div>
                 <div className="kpi-sub">Order value protected</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">
+                  Contacted / Resolved
+                  <InfoTip text="Total NDRs where outreach started vs threads fully resolved and confirmed in the TMS." />
+                </div>
+                <div className="kpi-value">{(metrics?.contacted ?? 0).toLocaleString("en-IN")} / {(metrics?.resolved ?? 0).toLocaleString("en-IN")}</div>
+                <div className="kpi-sub">of {(metrics?.total_ndrs ?? 0).toLocaleString("en-IN")} NDRs ingested</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">
+                  Avg time to resolve
+                  <InfoTip text="Mean elapsed time from conversation creation to TMS-confirmed resolution. Target median is under 2 hours." />
+                </div>
+                <div className="kpi-value">{formatDurationMinutes(metrics?.avg_time_to_resolve_minutes)}</div>
+                <div className="kpi-sub">Target: under 2h median</div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">
@@ -789,7 +836,7 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
               <div className="card thread-card">
                 <div className="thread-head">
                   <div className="thread-title">{selected ? selected.awb : "Select a conversation"}</div>
-                  {selected && selected.status !== "opted_out" && (
+                  {selected && !["opted_out", "resolved", "closed"].includes(selected.status) && (
                     <button className={`btn ${selected.ai_enabled ? "primary" : ""}`} onClick={toggleTakeover}>
                       {selected.ai_enabled ? "Take over (Human)" : "Resume AI Takeover"}
                     </button>
@@ -805,10 +852,15 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
                     </div>
                   ))}
                 </div>
-                {selected && !selected.ai_enabled && (
+                {selected && selected.status === "opted_out" && (
+                  <div className="paused-note" style={{ background: "var(--human-bg)", color: "var(--human-fg)" }}>
+                    STOP opt-out active — messaging this customer is legally prohibited.
+                  </div>
+                )}
+                {selected && selected.status !== "opted_out" && !selected.ai_enabled && (
                   <div className="paused-note">AI paused: human takeover active</div>
                 )}
-                {selected && (
+                {selected && selected.status !== "opted_out" && (
                   <form className="composer" onSubmit={(e) => sendMessage(e, false)}>
                     <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Type an ops reply..." />
                     <button className="btn primary" type="submit">Send</button>
@@ -924,7 +976,12 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
                     </div>
                   ))}
                 </div>
-                {selected && (
+                {selected && selected.status === "opted_out" && (
+                  <div className="paused-note" style={{ background: "var(--human-bg)", color: "var(--human-fg)" }}>
+                    You opted out via STOP. Automated messages are permanently disabled for this shipment.
+                  </div>
+                )}
+                {selected && selected.status !== "opted_out" && (
                   <form className="composer" onSubmit={(e) => sendMessage(e, true)}>
                     <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Reply as customer (EN / Hinglish / HI / TA)..." />
                     <button className="btn primary" type="submit">Send</button>
@@ -1090,7 +1147,8 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <span className="source-tag live">Live DB / Redis</span>
                 <span className="source-tag">
-                  G1 Eval snapshot: {evalResults.mode} • {new Date(evalResults.generated_at).toLocaleDateString()}
+                  G1 Eval snapshot: {evalResults.mode}
+                  {!String(evalResults.mode || "").startsWith("live-gemini") ? " (not live Gemini accuracy)" : ""} • {new Date(evalResults.generated_at).toLocaleDateString()}
                 </span>
               </div>
             </div>

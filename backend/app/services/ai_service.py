@@ -5,7 +5,12 @@ import time
 from typing import Any
 
 from app.core.config import settings
-from app.core.pii import mask_pii
+from app.core.pii import (
+    mask_pii,
+    mask_pii_for_logs,
+    redact_address_confirmation_text,
+    sanitize_workflow_state_for_llm,
+)
 from app.schemas.ai import AIAnalysisResult
 
 logger = logging.getLogger("ndr_rescue.ai")
@@ -36,10 +41,15 @@ class AIService:
     ) -> tuple[AIAnalysisResult, int, float]:
         """Returns (AIAnalysisResult, total_tokens, cost_inr). Always masks PII before LLM."""
         safe_message = mask_pii(message)
+        # Never re-send previously captured addresses in history or workflow_state to third-party LLMs
         safe_history = [
-            {"sender": h["sender"], "text": mask_pii(h["text"])}
+            {
+                "sender": h["sender"],
+                "text": redact_address_confirmation_text(mask_pii(h["text"])),
+            }
             for h in (history or [])
         ]
+        safe_state = sanitize_workflow_state_for_llm(workflow_state)
 
         keys = settings.gemini_key_list
         if not keys:
@@ -53,11 +63,17 @@ class AIService:
         prompt = (
             "You are an NLU parser for Dellivery COD NDR rescue. "
             "Use the conversation history and latest customer message to classify intent into JSON matching the schema. "
-            "Never invent pincodes, addresses, or confirmations. "
-            "Detect language as one of: en, hinglish, hi, ta.\n"
+            "Never invent pincodes, addresses, landmarks, slots, or confirmations. "
+            "If the customer does NOT state a slot (morning/afternoon/evening), leave slot as null. "
+            "If the customer does NOT state a landmark, leave landmark as null. "
+            "Detect language as one of: en, hinglish, hi, ta (use hi for Devanagari script, ta for Tamil script, hinglish for Romanized Hindi). "
+            "Classify explicit cancellation/return requests like 'I don't want it anymore, return it', 'Nahi chahiye ab, wapas le jao', "
+            "'अब नहीं चाहिए, वापस ले जाइए' as CUSTOMER_REFUSAL or NOT_MY_ORDER. "
+            "Set customer_confirmation=true ONLY for clear affirmative confirmations (yes/haan/हाँ/ஆம்/correct/sahi hai); "
+            "set false for rejections (no/nahi/नहीं/இல்லை/wrong/change) or questions.\n"
             f"Brand: {brand} (tone: {tone or 'friendly'})\n"
-            f"Workflow state: {json.dumps(workflow_state)}\n"
-            f"Conversation history: {json.dumps(safe_history)}\n"
+            f"Workflow state: {json.dumps(safe_state)}\n"
+            f"Conversation history: {json.dumps(safe_history, ensure_ascii=False)}\n"
             f"Latest customer message: {safe_message}\n"
         )
 
@@ -114,9 +130,8 @@ class AIService:
                     return parsed, total_tokens, cost_inr
                 except Exception as exc:
                     last_error = exc
-                    msg = str(exc)
+                    msg = mask_pii_for_logs(str(exc))
                     if "503" in msg or "UNAVAILABLE" in msg:
-                        # Capacity spike is per-model; short cooldown on this (key, model) and move to next model
                         self._cooldown_until[pair] = time.monotonic() + 10.0
                         logger.warning("[AI] Model %s overloaded (503), trying next model in waterfall", model_name)
                         break
@@ -125,18 +140,17 @@ class AIService:
                         logger.warning("[AI] Gemini key #%d/%d on %s hit 429 (cooldown 30s)", idx + 1, num_keys, model_name)
                     elif "403" in msg or "PERMISSION_DENIED" in msg or "API_KEY_INVALID" in msg:
                         self._key_cooldown_until[idx] = time.monotonic() + 300.0
-                        logger.warning("[AI] Gemini key #%d/%d auth error (key cooldown 300s): %s", idx + 1, num_keys, exc)
+                        logger.warning("[AI] Gemini key #%d/%d auth error (key cooldown 300s): %s", idx + 1, num_keys, msg[:200])
                     elif "404" in msg or "NOT_FOUND" in msg:
-                        # Model unavailable for this key/account; isolate only this (key, model) pair
                         self._cooldown_until[pair] = time.monotonic() + 3600.0
                         logger.warning("[AI] Model %s not available on key #%d/%d (pair cooldown 3600s)", model_name, idx + 1, num_keys)
                     else:
                         self._cooldown_until[pair] = time.monotonic() + 120.0
                         logger.warning(
                             "[AI] Gemini key #%d/%d failed on %s (pair cooldown 120s): %s",
-                            idx + 1, num_keys, model_name, exc,
+                            idx + 1, num_keys, model_name, msg[:200],
                         )
 
         raise GeminiAPIExhaustedError(
-            f"All Gemini models/keys failed ({', '.join(model_waterfall)}). Last error: {last_error}"
+            f"All Gemini models/keys failed ({', '.join(model_waterfall)}). Last error: {mask_pii_for_logs(str(last_error))[:200]}"
         )

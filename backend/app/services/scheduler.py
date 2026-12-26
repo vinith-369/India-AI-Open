@@ -1,4 +1,4 @@
-"""Background APScheduler jobs: 30-min single reminder and unknown TMS op reconciliation."""
+"""Background APScheduler jobs: single localized 3h reminder, unknown TMS op reconciliation, auto-poll, and AI retry queue."""
 
 import logging
 import uuid
@@ -8,16 +8,17 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.pii import mask_pii_for_logs
 from app.core.redis_client import dequeue_ai_retry, enqueue_ai_retry, invalidate_metrics_cache
 from app.models.models import BrandConfig, Conversation, Message, ReminderJob, Shipment, ShipmentTimeline, TMSOperation
 from app.services.ai_service import GeminiAPIExhaustedError
 from app.services.ingestion import poll_open_ndrs
-from app.services.tms_client import TMSClient
+from app.services.tms_client import TMSClient, shipment_matches_write
 from app.services.workflow import WorkflowOrchestrator
 
 logger = logging.getLogger("ndr_rescue.scheduler")
 
-REMINDER_AFTER_MINUTES = 180  # 3 hours
+REMINDER_AFTER_MINUTES = 180  # 3 hours default (configurable per brand via brand_configs.reminder_minutes)
 MAX_AI_RETRIES = 4
 _scheduler: AsyncIOScheduler | None = None
 _retry_orchestrator = WorkflowOrchestrator()
@@ -25,6 +26,10 @@ _retry_orchestrator = WorkflowOrchestrator()
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def build_reminder_message(language: str) -> str:
@@ -51,8 +56,23 @@ def build_reminder_message(language: str) -> str:
     return reminders[lang]
 
 
+def build_reconcile_confirmation(language: str, action: str) -> str:
+    label = action.replace("_", " ")
+    if language == "hinglish":
+        return f"Update: aapki {label} request courier system se confirm ho gayi hai. Dhanyavaad!"
+    if language == "hi":
+        return f"अपडेट: आपका {label} अनुरोध अब कूरियर सिस्टम से कन्फर्म हो गया है। धन्यवाद!"
+    if language == "ta":
+        return "புதுப்பிப்பு: உங்கள் கோரிக்கை கூரியர் அமைப்பில் உறுதிப்படுத்தப்பட்டது. நன்றி!"
+    return f"Update: your {label} request is now confirmed with the courier system. Thank you!"
+
+
 def run_reminder_job() -> None:
-    """Send at most ONE localized reminder after brand's reminder_minutes (default 2h); no human takeover."""
+    """Send at most ONE localized reminder after brand's reminder_minutes (default 180m = 3h).
+
+    Optional: if REMINDER_AUTO_ESCALATE_MINUTES > 0, hand silent threads to pending_ops
+    after that many minutes post-reminder. Default 0 keeps threads open per docs/discovery.md.
+    """
     db = SessionLocal()
     try:
         brand_minutes: dict[str, int] = {
@@ -63,7 +83,8 @@ def run_reminder_job() -> None:
             row[0]: row[1] for row in db.query(Shipment.awb, Shipment.brand).all()
         }
         now = _utcnow()
-        # Check conversations with no reminder sent yet
+        changed = False
+
         waiting = (
             db.query(Conversation)
             .filter(
@@ -73,11 +94,10 @@ def run_reminder_job() -> None:
             )
             .all()
         )
-        changed = False
         for conv in waiting:
             brand = ship_brands.get(conv.awb, "")
             delay_min = brand_minutes.get(brand, REMINDER_AFTER_MINUTES)
-            if conv.updated_at and conv.updated_at > (now - timedelta(minutes=delay_min)):
+            if conv.updated_at and _as_utc(conv.updated_at) > (now - timedelta(minutes=delay_min)):
                 continue
             existing = (
                 db.query(ReminderJob)
@@ -100,23 +120,59 @@ def run_reminder_job() -> None:
             )
             reminder_text = build_reminder_message(conv.language)
             db.add(Message(conversation_id=conv.conversation_id, sender="ai", message_text=reminder_text, language=conv.language))
+            db.add(
+                ShipmentTimeline(
+                    awb=conv.awb,
+                    conversation_id=conv.conversation_id,
+                    event_type="REMINDER_SENT",
+                    description=f"Sent single localized reminder ({conv.language}) after {delay_min}m silence",
+                    event_metadata={"language": conv.language, "delay_minutes": delay_min},
+                )
+            )
             conv.reminder_sent_at = now
             conv.updated_at = now
             changed = True
             logger.info("[SCHEDULER] Sent %dm reminder (%s) for conv=%s awb=%s", delay_min, conv.language, conv.conversation_id, conv.awb)
+
+        # Optional post-reminder escalation to ops desk when explicitly configured
+        if settings.reminder_auto_escalate_minutes > 0:
+            cutoff = now - timedelta(minutes=settings.reminder_auto_escalate_minutes)
+            silent_after_reminder = (
+                db.query(Conversation)
+                .filter(
+                    Conversation.status == "waiting_customer",
+                    Conversation.ai_enabled.is_(True),
+                    Conversation.reminder_sent_at.is_not(None),
+                    Conversation.reminder_sent_at <= cutoff,
+                )
+                .all()
+            )
+            for conv in silent_after_reminder:
+                conv.status = "pending_ops"
+                conv.ai_enabled = False
+                conv.updated_at = now
+                db.add(
+                    ShipmentTimeline(
+                        awb=conv.awb,
+                        conversation_id=conv.conversation_id,
+                        event_type="NO_REPLY_ESCALATED",
+                        description=f"No reply {settings.reminder_auto_escalate_minutes}m after reminder; handed to ops desk",
+                    )
+                )
+                changed = True
 
         if changed:
             db.commit()
             invalidate_metrics_cache()
     except Exception as exc:
         db.rollback()
-        logger.warning("[SCHEDULER] Reminder job error: %s", exc)
+        logger.warning("[SCHEDULER] Reminder job error: %s", mask_pii_for_logs(str(exc)))
     finally:
         db.close()
 
 
 async def run_reconcile_job() -> None:
-    """Reconcile 'unknown' TMS ops: read shipment first; if missing, safely retry with same Idempotency-Key."""
+    """Reconcile 'unknown' TMS ops: read shipment first (payload-aware); if missing, safely retry with same Idempotency-Key."""
     db = SessionLocal()
     try:
         unknown_ops = (
@@ -132,26 +188,23 @@ async def run_reconcile_job() -> None:
             if not tms_key:
                 continue
             tms = TMSClient(api_key=tms_key)
+            payload = ((conv.workflow_state or {}).get("pending_payload") or {}) if conv else {}
             try:
                 ship = await tms.get_shipment(op.awb)
-                timeline = ship.get("timeline") or []
-                reconciled = (
-                    (op.action == "opt_out" and bool(ship.get("opted_out")))
-                    or (op.action == "reattempt" and ship.get("next_attempt") is not None)
-                    or (op.action == "prepaid" and str(ship.get("payment_mode", "")).lower() == "prepaid")
-                    or (op.action == "rto" and "rto" in str(ship.get("status", "")).lower())
-                    or any(op.action.replace("_update", "") in str(ev.get("event", "")).lower() for ev in timeline)
-                )
+                reconciled = shipment_matches_write(ship, op.action, payload)
 
                 # If NOT applied on TMS yet, safely re-send using the exact same Idempotency-Key
                 if not reconciled and conv:
-                    payload = (conv.workflow_state or {}).get("pending_payload") or {}
                     try:
-                        if op.action == "reattempt" and payload.get("date"):
-                            await tms.reattempt(op.awb, payload["date"], payload.get("slot", "morning"), payload.get("note", "Customer requested"), op.idempotency_key)
+                        if op.action == "reattempt" and payload.get("date") and payload.get("slot"):
+                            await tms.reattempt(
+                                op.awb, payload["date"], payload["slot"], payload.get("note", "Customer requested"), op.idempotency_key
+                            )
                             reconciled = True
-                        elif op.action == "address_update" and payload.get("pincode"):
-                            await tms.update_address(op.awb, payload.get("line1", ""), payload.get("landmark", ""), payload.get("city", ""), payload["pincode"], op.idempotency_key)
+                        elif op.action == "address_update" and payload.get("pincode") and payload.get("line1"):
+                            await tms.update_address(
+                                op.awb, payload["line1"], payload.get("landmark", ""), payload.get("city", ""), payload["pincode"], op.idempotency_key
+                            )
                             reconciled = True
                         elif op.action == "prepaid":
                             await tms.switch_to_prepaid(op.awb, op.idempotency_key)
@@ -164,33 +217,38 @@ async def run_reconcile_job() -> None:
                             reconciled = True
                     except Exception as retry_exc:
                         op.retry_count += 1
-                        op.last_error = str(retry_exc)[:500]
+                        op.last_error = mask_pii_for_logs(str(retry_exc))[:500]
                         op.updated_at = _utcnow()
                         changed = True
-                        logger.warning("[SCHEDULER] Retry failed for op=%s awb=%s: %s", op.id, op.awb, retry_exc)
+                        logger.warning("[SCHEDULER] Retry failed for op=%s awb=%s: %s", op.id, op.awb, mask_pii_for_logs(str(retry_exc))[:200])
 
                 if reconciled:
                     op.status = "success"
                     op.completed_at = _utcnow()
                     if conv:
-                        conv.status = "resolved"
+                        if op.action == "opt_out":
+                            conv.status = "opted_out"
+                            conv.ai_enabled = False
+                        else:
+                            conv.status = "resolved"
                         conv.outcome = op.action
                         conv.resolved_at = _utcnow()
                         conv.updated_at = _utcnow()
-                        confirm_text = f"Update: your {op.action.replace('_', ' ')} request is now confirmed with the courier system. Thank you!"
-                        db.add(Message(conversation_id=conv.conversation_id, sender="ai", message_text=confirm_text, language=conv.language))
+                        confirm_text = build_reconcile_confirmation(conv.language, op.action)
+                        if op.action != "opt_out":
+                            db.add(Message(conversation_id=conv.conversation_id, sender="ai", message_text=confirm_text, language=conv.language))
                         db.add(
                             ShipmentTimeline(
                                 awb=op.awb,
                                 conversation_id=conv.conversation_id,
                                 event_type=f"TMS_{op.action.upper()}_RECONCILED",
-                                description=f"Confirmed {op.action} after reconciliation/retry",
+                                description=f"Confirmed {op.action} after payload-aware reconciliation/retry",
                             )
                         )
                     changed = True
                     logger.info("[SCHEDULER] Reconciled/retried TMS op=%s awb=%s action=%s", op.id, op.awb, op.action)
             except Exception as exc:
-                logger.warning("[SCHEDULER] Reconcile check failed for op=%s: %s", op.id, exc)
+                logger.warning("[SCHEDULER] Reconcile check failed for op=%s: %s", op.id, mask_pii_for_logs(str(exc))[:200])
 
         if changed:
             db.commit()
@@ -210,7 +268,7 @@ async def run_poll_job() -> None:
             invalidate_metrics_cache()
             logger.info("[SCHEDULER] Auto-synced %d new NDR event(s)", result["new_ndr_events"])
     except Exception as exc:
-        logger.warning("[SCHEDULER] Auto-poll error: %s", exc)
+        logger.warning("[SCHEDULER] Auto-poll error: %s", mask_pii_for_logs(str(exc))[:200])
     finally:
         db.close()
 
@@ -227,7 +285,7 @@ async def run_ai_retry_job() -> None:
     db = SessionLocal()
     try:
         conv = db.get(Conversation, uuid.UUID(str(conv_id)))
-        if not conv or not conv.ai_enabled or conv.status in {"closed", "opted_out"}:
+        if not conv or not conv.ai_enabled or conv.status in {"closed", "opted_out", "resolved"}:
             return
         try:
             await _retry_orchestrator.process_customer_message(
@@ -238,7 +296,7 @@ async def run_ai_retry_job() -> None:
         except GeminiAPIExhaustedError as exc:
             if attempt < MAX_AI_RETRIES:
                 enqueue_ai_retry(str(conv_id), message_text, attempt=attempt + 1)
-                logger.warning("[RETRY] Re-queued conv=%s next_attempt=%d: %s", conv_id, attempt + 1, exc)
+                logger.warning("[RETRY] Re-queued conv=%s next_attempt=%d: %s", conv_id, attempt + 1, mask_pii_for_logs(str(exc))[:200])
             else:
                 conv.ai_enabled = False
                 conv.status = "pending_ops"
@@ -278,8 +336,9 @@ def start_scheduler() -> None:
     _scheduler.add_job(run_reconcile_job, "interval", minutes=2, id="ndr_reconcile_job", replace_existing=True)
     _scheduler.start()
     logger.info(
-        "[SCHEDULER] Started auto-poll (%ds, incremental), AI retry (30s), reminder (1m), and reconciliation (2m) jobs",
+        "[SCHEDULER] Started auto-poll (%ds, incremental), AI retry (30s), reminder (1m, default %dm), and reconciliation (2m) jobs",
         max(settings.poll_interval_seconds, 30),
+        REMINDER_AFTER_MINUTES,
     )
 
 

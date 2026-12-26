@@ -58,15 +58,99 @@
   "failure_reasons": {},
   "sample_failures": [],
   "dashboard_insights": {
+    "window": "all",
     "ai_only_resolution_rate": 38.4,
     "resolution_rate": 38.4,
     "customer_response_rate": 95.0,
     "no_response_rate": 5.0,
+    "replied_count": 950,
+    "rescue_rate_of_replied": 34.1,
+    "rto_cost_avoided_inr": 56700.0,
     "avg_customer_turns_to_resolve": 1.74,
     "rto_rate": 6.0,
     "tms_write_success_rate": 0.0,
     "tms_unconfirmed_writes": 0,
     "avg_tokens_per_conversation": 146.3,
+    "ai_retry_queue_depth": 0,
+    "reminded_count": 0,
+    "replied_after_reminder": 0,
+    "reminder_lift_rate": 0.0,
+    "escalation_breakdown": {
+      "human_takeover": 300,
+      "abuse": 63
+    },
+    "rescue_by_brand": [
+      {
+        "brand": "Bewakoof",
+        "total": 100,
+        "rescued": 42,
+        "rescue_rate": 42.0,
+        "active": true
+      },
+      {
+        "brand": "Bombay Shaving Co",
+        "total": 100,
+        "rescued": 20,
+        "rescue_rate": 20.0,
+        "active": true
+      },
+      {
+        "brand": "Lenskart Lite",
+        "total": 100,
+        "rescued": 42,
+        "rescue_rate": 42.0,
+        "active": true
+      },
+      {
+        "brand": "Mamaearth",
+        "total": 100,
+        "rescued": 5,
+        "rescue_rate": 5.0,
+        "active": false
+      },
+      {
+        "brand": "Plum",
+        "total": 100,
+        "rescued": 42,
+        "rescue_rate": 42.0,
+        "active": true
+      },
+      {
+        "brand": "Snitch",
+        "total": 100,
+        "rescued": 42,
+        "rescue_rate": 42.0,
+        "active": true
+      },
+      {
+        "brand": "Sugar Cosmetics",
+        "total": 100,
+        "rescued": 30,
+        "rescue_rate": 30.0,
+        "active": true
+      },
+      {
+        "brand": "The Souled Store",
+        "total": 100,
+        "rescued": 27,
+        "rescue_rate": 27.0,
+        "active": true
+      },
+      {
+        "brand": "Wakefit",
+        "total": 100,
+        "rescued": 42,
+        "rescue_rate": 42.0,
+        "active": true
+      },
+      {
+        "brand": "boAt",
+        "total": 100,
+        "rescued": 32,
+        "rescue_rate": 32.0,
+        "active": true
+      }
+    ],
     "outcome_breakdown": {
       "reattempt": 170,
       "address_update": 84,
