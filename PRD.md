@@ -1257,15 +1257,12 @@ Use:
 
 ## 12.5 Rate Limiting
 
-TMS limit:
+TMS limit: **30 requests per minute per API key.**
 
-30 requests per minute per API key.
-
-Implement a rate limiter that respects this limit.
-
-For the single-instance pilot, an in-memory limiter is acceptable.
-
-If multiple backend instances are deployed, the limiter must be moved to shared storage or a distributed coordination mechanism.
+Implementation (`backend/app/services/tms_client.py`):
+- Uses a **shared per-`api_key` in-memory sliding-window registry** (`_LIMITERS_BY_KEY`, `max_calls=28`, `period_seconds=60.0`) so concurrent `TMSClient` instances (e.g., customer chat writes + auto-poll + reconciliation job) never exceed 28 req/min combined for the same key.
+- **Why shared per key:** previously each `TMSClient()` created its own isolated 28/min counter, allowing parallel requests to burst past 30/min and trigger `429 Retry-After` delays. Sharing one limiter per key has zero overhead under 28/min and is strictly faster under bursts because it eliminates wasted `429` round-trips.
+- **Scaling note:** for the single-instance pilot (e.g., one Render service), the in-memory registry is sufficient. If multiple backend replicas are deployed, move the sliding-window counter to Upstash Redis so all workers share one global budget per key.
 
 ## 12.6 Retry Strategy
 
@@ -1382,11 +1379,43 @@ Number of NDRs saved via a TMS-confirmed recovery action (a confirmed reattempt 
 
 Average duration between conversation creation and successful resolution.
 
+### Rescue Funnel (5 Stages)
+
+Ordered from ingestion to verified recovery, with log-scaled bars, step-to-step conversion pills, and a live drop-off callout:
+1. **NDRs received** (`total_ndrs`)
+2. **Contacted** (`contacted`)
+3. **Customer replied** (derived from `customer_response_rate × contacted`)
+4. **Recovery agreed** (`rescued`: `reattempt`, `address_update`, `prepaid`)
+5. **TMS confirmed** (`resolved`: verified TMS write-back; when lower than *Recovery agreed*, the insight banner explicitly flags the gap as pending TMS verification/reconciliation)
+
+### Contextual Help (`InfoTip`)
+
+Every KPI card, funnel stage, table metric, conversation panel field, brand setting, and eval metric provides an accessible hover/focus `ⓘ` info tooltip explaining how it is computed.
+
+### Overview & Quality Metric Placement (Scaled for High Reply Rates)
+
+- **Time-window filter:** `GET /api/ops/dashboard/metrics?window=all|today|24h|7d` (`today` uses IST midnight).
+- **Overview 2×4 KPI ledger:** `Rescue rate (of contacted + of replied)`, `COD value rescued`, `RTO cost avoided (rescued × ₹175 midpoint)`, `AI cost per rescue`, `AI-only resolution`, `Human takeover`, `TMS write success`, and `RTO rate`.
+- **Live Ops Health Strip:** `AI retry queue` depth (live Upstash Redis `ndr:ai:retry_queue`), `Reminder lift (3h)` (`replied_after_reminder / reminded_count`), and `Replied → rescued`.
+- **Unclipped `Needs you now` queue:** loaded directly from `GET /api/ops/conversations?status=pending_ops&limit=500` so escalations are never hidden by the general `limit=200` thread list, with filterable escalation reason badges (`TMS unconfirmed`, `Abuse`, `Retry exhausted`, `Paused brand`, `Human takeover`).
+- **Rescue by brand:** per-brand total NDRs, rescued count, rescue rate, and active/paused state joined with `brand_configs`.
+- **Moved to Quality & health:** `Avg turns to resolve` and `Avg tokens / conversation` live alongside G1 (`Outcome accuracy: 98%` on 300 samples + live `AI cost per rescue (₹)`), live `TMS write success`, live `AI retry queue`, provenance tags (`Live DB / Redis` vs. dated snapshot), visual accuracy bars, and the real `c=1 → 20` concurrency benchmark table (`73/73 = 100%`).
+
 ### Pending Human Review
 
 Number of conversations requiring operations intervention.
 
-## 13.3 Dashboard Layout
+## 13.3 Production Reliability Decisions (Live-Verified)
+
+1. **Gemini `v1beta` + Per-`(key, model)` Cooldowns + `asyncio.to_thread`** (`backend/app/services/ai_service.py`):
+   - **Reason:** Live concurrency testing revealed `gemini-2.5-flash-lite` failed with `400 INVALID_ARGUMENT` on `v1` (fixed by `v1beta`) and `404` on newer accounts. Global per-key cooldowns caused one unavailable fallback model to lock out healthy keys for 300s, collapsing `c=10` success to `18.2%`. Isolating cooldowns per `(key, model)` (`503`: 10s, `429`: 30s, `404`: 3600s, auth `403`: global 300s) and moving SDK calls into `asyncio.to_thread` raised `c=10` success to **`100.0%`**.
+   - **Model waterfall:** `gemini-2.5-flash` → `gemini-2.5-flash-lite` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite` (dead `gemini-2.0-flash` removed).
+2. **Release DB Connections During Gemini HTTP Calls + Pool Cap `10+4`** (`backend/app/services/workflow.py`, `backend/app/core/database.py`):
+   - **Reason:** Holding a PostgreSQL connection idle for 5–20s during Gemini calls caused `FATAL: EMAXCONNSESSION` at `c=20` against Supabase Session Pooler's 15-client cap. Committing the customer message first, calling `db.close()` before Gemini, re-attaching ORM objects after, and capping SQLAlchemy at `pool_size=10, max_overflow=4` (`pool_timeout=30`, `pool_recycle=180`) reduced connection hold time by ~50× and achieved **`73/73 (100.0%)` across `c=1 → 20` with zero errors** (`₹0.0231 / conversation`).
+3. **Tail-Page Incremental Sync** (`backend/app/services/ingestion.py`):
+   - Because the TMS sandbox orders open NDRs oldest → newest, `poll_open_ndrs(incremental=True)` reads `total`/`per_page` from page 1 and jumps directly to `last_page` (`~19.5s` end-to-end including first greeting creation; `GET /api/ops/dashboard/metrics` responds in `~2.0s`).
+
+## 13.4 Dashboard Layout
 
 **Top Navigation**
 - Dellivery logo.
@@ -1680,6 +1709,18 @@ Computed in **one single PostgreSQL CTE query** (`FILTER (WHERE ...)` + `jsonb_o
 - `pending_human_review`, `opted_out`, `avg_time_to_resolve_minutes`
 - `cost_per_rescue_inr`, `human_takeover_rate`, `cod_value_rescued_inr`
 - `rescue_rate_by_reason` (per-reason rescue %)
+- `insights` (DB-agnostic block computed via portable SQLAlchemy ORM in `compute_dashboard_insights()`, directly testable on SQLite while headline KPIs use PostgreSQL-only SQL `FILTER` / `jsonb_object_agg`):
+
+| Field | Definition |
+|---|---|
+| `ai_only_resolution_rate` | Resolved with no human takeover ÷ contacted |
+| `resolution_rate` | Resolved ÷ contacted |
+| `customer_response_rate` / `no_response_rate` | Conversations where the customer replied at least once (and the complement) |
+| `avg_customer_turns_to_resolve` | Mean customer messages per resolved conversation |
+| `rto_rate` | RTO outcomes ÷ contacted |
+| `tms_write_success_rate` / `tms_unconfirmed_writes` | TMS writes confirmed vs. stuck in `unknown` (needs ops follow-up) |
+| `avg_tokens_per_conversation` | LLM load per conversation |
+| `outcome_breakdown`, `language_mix` | Counts per outcome and per language |
 
 ### POST `/api/ops/sync`
 
@@ -1725,6 +1766,16 @@ Request:
 Sends a human operations reply.
 
 ### GET `/api/ops/shipments/{awb}/timeline`
+
+Returns the chronological event timeline for the shipment.
+
+### GET `/api/ops/brands`
+
+Returns all brand configurations (`brand_configs`), including `active`, `greeting`, `supported_languages`, `reminder_minutes` (default `180` = 3 hours), and `configuration` (`tone`, `allowed_actions`).
+
+### PUT `/api/ops/brands/{brand}`
+
+Updates a brand's runtime configuration. `workflow.py` enforces `configuration.allowed_actions` before any TMS mutation (escalating politely to `pending_ops` if disabled), and `scheduler.py` sends a single localized reminder (`en`, `hinglish`, `hi`, `ta`) after each brand's `reminder_minutes`.
 
 Returns chronological shipment events.
 

@@ -42,7 +42,7 @@ The sandbox does not report whether the next attempt was delivered. Re-attempt s
 - Collect a slot (today to +3 days IST, no Sunday, morning / afternoon / evening), or an address with landmark and a pincode the TMS serves, or prepaid. Confirm, then write.
 - Explicit "I never ordered this, cancel it" plus confirmation → RTO. Unsure cases go to ops. Abuse: one polite close, an ops contact, no TMS write. Off-topic: one redirect, then ops. Discount or refund: refuse, then offer re-attempt or return. No money off, no free delivery.
 - Address correction completes with a confirmed `address_update` write only, matching the problem statement and sample address conversations. Do not ask for a slot or write an extra re-attempt.
-- One reminder, 30 minutes after the last outbound message still waiting on the customer, including mid-flow silence. Then ops.
+- One localized reminder (`en`/`hinglish`/`hi`/`ta`), 3 hours (180 min, configurable per brand) after silence, leaving the thread open for replies (no auto human takeover).
 - STOP calls the TMS opt-out and stops all automation, even if that call fails locally first.
 - Ops console: filters, thread, timeline, takeover and resume, the metrics above (no charts).
 - TMS client: pagination, rate limit, backoff on 500s and 429s, one idempotency key per logical write, reconcile when the response is lost.

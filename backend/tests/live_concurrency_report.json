@@ -1,0 +1,68 @@
+{
+  "waves": [
+    {
+      "wave": "Wave 1 (c=1 baseline)",
+      "concurrency": 1,
+      "conversations": 3,
+      "wall_time_s": 34.57,
+      "turns_ok": 6,
+      "turns_total": 6,
+      "success_rate_pct": 100.0,
+      "throughput_rps": 0.17,
+      "p50_ms": 4152.3,
+      "p95_ms": 10090.0,
+      "max_ms": 10090.0,
+      "tokens": 7452,
+      "cost_inr": 0.1119,
+      "errors": {}
+    },
+    {
+      "wave": "Wave 2 (c=5 realistic)",
+      "concurrency": 5,
+      "conversations": 5,
+      "wall_time_s": 36.99,
+      "turns_ok": 8,
+      "turns_total": 8,
+      "success_rate_pct": 100.0,
+      "throughput_rps": 0.22,
+      "p50_ms": 13504.5,
+      "p95_ms": 16845.9,
+      "max_ms": 16845.9,
+      "tokens": 12765,
+      "cost_inr": 0.1914,
+      "errors": {}
+    },
+    {
+      "wave": "Wave 3 (c=10 heavy)",
+      "concurrency": 10,
+      "conversations": 10,
+      "wall_time_s": 79.07,
+      "turns_ok": 20,
+      "turns_total": 20,
+      "success_rate_pct": 100.0,
+      "throughput_rps": 0.25,
+      "p50_ms": 24541.0,
+      "p95_ms": 44084.6,
+      "max_ms": 50319.7,
+      "tokens": 14115,
+      "cost_inr": 0.2118,
+      "errors": {}
+    },
+    {
+      "wave": "Wave 4 (c=20 stress)",
+      "concurrency": 20,
+      "conversations": 20,
+      "wall_time_s": 137.55,
+      "turns_ok": 39,
+      "turns_total": 39,
+      "success_rate_pct": 100.0,
+      "throughput_rps": 0.28,
+      "p50_ms": 34613.0,
+      "p95_ms": 68754.4,
+      "max_ms": 108179.3,
+      "tokens": 24287,
+      "cost_inr": 0.3645,
+      "errors": {}
+    }
+  ]
+}

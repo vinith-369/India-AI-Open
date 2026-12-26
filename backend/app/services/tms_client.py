@@ -37,11 +37,24 @@ class AsyncRateLimiter:
             await asyncio.sleep(sleep_for)
 
 
+_LIMITERS_BY_KEY: dict[str, AsyncRateLimiter] = {}
+
+
+def get_rate_limiter(api_key: str, max_calls: int = 28, period_seconds: float = 60.0) -> AsyncRateLimiter:
+    """Return a shared per-API-key limiter so concurrent TMSClient instances stay under 30 req/min."""
+    key = api_key or "__default__"
+    limiter = _LIMITERS_BY_KEY.get(key)
+    if limiter is None:
+        limiter = AsyncRateLimiter(max_calls=max_calls, period_seconds=period_seconds)
+        _LIMITERS_BY_KEY[key] = limiter
+    return limiter
+
+
 class TMSClient:
     def __init__(self, api_key: str | None = None, base_url: str | None = None) -> None:
         self.base_url = (base_url or settings.tms_base_url).rstrip("/")
         self.api_key = api_key or settings.tms_api_key
-        self._limiter = AsyncRateLimiter(max_calls=28, period_seconds=60.0)
+        self._limiter = get_rate_limiter(self.api_key, max_calls=28, period_seconds=60.0)
 
     def _headers(self, idempotency_key: str | None = None) -> dict[str, str]:
         headers = {

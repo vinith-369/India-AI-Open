@@ -96,3 +96,14 @@ def dequeue_ai_retry() -> dict[str, Any] | None:
     if _local_retry_queue:
         return _local_retry_queue.pop(0)
     return None
+
+
+def get_ai_retry_queue_depth() -> int:
+    """Return current number of pending AI retry jobs in Redis (or local fallback queue)."""
+    redis = get_redis()
+    if redis is not None:
+        try:
+            return int(redis.llen(AI_RETRY_QUEUE_KEY) or 0)
+        except Exception as exc:
+            logger.warning("[REDIS] LLEN retry failed: %s", exc)
+    return len(_local_retry_queue)

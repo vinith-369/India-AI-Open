@@ -131,10 +131,10 @@ class BrandConfig(Base):
     __tablename__ = "brand_configs"
 
     brand: Mapped[str] = mapped_column(String(128), primary_key=True)
-    greeting: Mapped[str] = mapped_column(Text, default="Hi {customer_name}, we tried delivering your {brand} order ({awb}).")
+    greeting: Mapped[str] = mapped_column(Text, default="Hi {customer_name}, we tried delivering your {brand} order ({awb}). Please share a preferred slot, corrected address, or pay online.")
     supported_languages: Mapped[list] = mapped_column(JSON, default=lambda: ["en", "hinglish", "hi", "ta"])
-    reminder_minutes: Mapped[int] = mapped_column(Integer, default=30)
-    configuration: Mapped[dict] = mapped_column(JSON, default=lambda: {"allowed_actions": ["reattempt", "address_update", "prepaid", "rto", "opt_out"]})
+    reminder_minutes: Mapped[int] = mapped_column(Integer, default=180)
+    configuration: Mapped[dict] = mapped_column(JSON, default=lambda: {"tone": "friendly", "allowed_actions": ["reattempt", "address_update", "prepaid", "rto", "opt_out"]})
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 

@@ -9,7 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.redis_client import dequeue_ai_retry, enqueue_ai_retry, invalidate_metrics_cache
-from app.models.models import Conversation, Message, ReminderJob, ShipmentTimeline, TMSOperation
+from app.models.models import BrandConfig, Conversation, Message, ReminderJob, Shipment, ShipmentTimeline, TMSOperation
 from app.services.ai_service import GeminiAPIExhaustedError
 from app.services.ingestion import poll_open_ndrs
 from app.services.tms_client import TMSClient
@@ -17,7 +17,7 @@ from app.services.workflow import WorkflowOrchestrator
 
 logger = logging.getLogger("ndr_rescue.scheduler")
 
-REMINDER_AFTER_MINUTES = 120  # 2 hours
+REMINDER_AFTER_MINUTES = 180  # 3 hours
 MAX_AI_RETRIES = 4
 _scheduler: AsyncIOScheduler | None = None
 _retry_orchestrator = WorkflowOrchestrator()
@@ -27,28 +27,63 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def build_reminder_message(language: str) -> str:
+    """Return a single polite follow-up reminder in the customer's language."""
+    lang = language if language in {"en", "hinglish", "hi", "ta"} else "en"
+    reminders = {
+        "en": (
+            "Friendly reminder: we're waiting for your reply to complete delivery of your order. "
+            "Reply with a preferred slot, corrected address, or STOP to opt out."
+        ),
+        "hinglish": (
+            "Friendly reminder: hum aapke order ki delivery complete karne ke liye aapke reply ka wait kar rahe hain. "
+            "Kripya apna preferred slot, sahi address bhejein, ya opt-out ke liye STOP reply karein."
+        ),
+        "hi": (
+            "अनुस्मारक: हम आपके ऑर्डर की डिलीवरी पूरी करने के लिए आपके जवाब का इंतज़ार कर रहे हैं। "
+            "कृपया अपनी पसंदीदा तारीख/समय या सही पता भेजें, या ऑप्ट-आउट के लिए STOP लिखें।"
+        ),
+        "ta": (
+            "நினைவூட்டல்: உங்கள் ஆர்டரின் டெலிவரியை முடிக்க உங்கள் பதிலுக்காக காத்திருக்கிறோம். "
+            "விருப்பமான நேரம், சரியான முகவரியை அனுப்பவும் அல்லது STOP எனப் பதிலளிக்கவும்."
+        ),
+    }
+    return reminders[lang]
+
+
 def run_reminder_job() -> None:
-    """Send at most ONE reminder after 2 hours of silence; leave conversation waiting (no human takeover)."""
+    """Send at most ONE localized reminder after brand's reminder_minutes (default 2h); no human takeover."""
     db = SessionLocal()
     try:
-        cutoff = _utcnow() - timedelta(minutes=REMINDER_AFTER_MINUTES)
+        brand_minutes: dict[str, int] = {
+            bc.brand: int(bc.reminder_minutes or REMINDER_AFTER_MINUTES)
+            for bc in db.query(BrandConfig).all()
+        }
+        ship_brands: dict[str, str] = {
+            row[0]: row[1] for row in db.query(Shipment.awb, Shipment.brand).all()
+        }
+        now = _utcnow()
+        # Check conversations with no reminder sent yet
         waiting = (
             db.query(Conversation)
             .filter(
                 Conversation.status == "waiting_customer",
                 Conversation.ai_enabled.is_(True),
                 Conversation.reminder_sent_at.is_(None),
-                Conversation.updated_at <= cutoff,
             )
             .all()
         )
         changed = False
         for conv in waiting:
+            brand = ship_brands.get(conv.awb, "")
+            delay_min = brand_minutes.get(brand, REMINDER_AFTER_MINUTES)
+            if conv.updated_at and conv.updated_at > (now - timedelta(minutes=delay_min)):
+                continue
             existing = (
                 db.query(ReminderJob)
                 .filter(
                     ReminderJob.conversation_id == conv.conversation_id,
-                    ReminderJob.reminder_type == "no_reply_2h",
+                    ReminderJob.reminder_type.in_(["no_reply_3h", "no_reply_2h", "no_reply_30m"]),
                 )
                 .first()
             )
@@ -57,21 +92,18 @@ def run_reminder_job() -> None:
             db.add(
                 ReminderJob(
                     conversation_id=conv.conversation_id,
-                    reminder_type="no_reply_2h",
-                    scheduled_at=_utcnow(),
-                    sent_at=_utcnow(),
+                    reminder_type="no_reply_3h",
+                    scheduled_at=now,
+                    sent_at=now,
                     status="sent",
                 )
             )
-            reminder_text = (
-                "Friendly reminder: we're waiting for your reply to complete delivery of your order. "
-                "Reply with a preferred slot, corrected address, or STOP to opt out."
-            )
+            reminder_text = build_reminder_message(conv.language)
             db.add(Message(conversation_id=conv.conversation_id, sender="ai", message_text=reminder_text, language=conv.language))
-            conv.reminder_sent_at = _utcnow()
-            conv.updated_at = _utcnow()
+            conv.reminder_sent_at = now
+            conv.updated_at = now
             changed = True
-            logger.info("[SCHEDULER] Sent 2h reminder for conv=%s awb=%s", conv.conversation_id, conv.awb)
+            logger.info("[SCHEDULER] Sent %dm reminder (%s) for conv=%s awb=%s", delay_min, conv.language, conv.conversation_id, conv.awb)
 
         if changed:
             db.commit()

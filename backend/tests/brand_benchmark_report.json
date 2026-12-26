@@ -1,0 +1,88 @@
+{
+  "total": 1000,
+  "passed": 1000,
+  "failed": 0,
+  "accuracy": 100.0,
+  "by_brand": {
+    "Wakefit": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "Plum": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "boAt": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "Sugar Cosmetics": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "Mamaearth": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "Bewakoof": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "Lenskart Lite": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "Bombay Shaving Co": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "Snitch": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    },
+    "The Souled Store": {
+      "pass": 100,
+      "total": 100,
+      "accuracy": 100.0
+    }
+  },
+  "failure_reasons": {},
+  "sample_failures": [],
+  "dashboard_insights": {
+    "ai_only_resolution_rate": 38.4,
+    "resolution_rate": 38.4,
+    "customer_response_rate": 95.0,
+    "no_response_rate": 5.0,
+    "avg_customer_turns_to_resolve": 1.74,
+    "rto_rate": 6.0,
+    "tms_write_success_rate": 0.0,
+    "tms_unconfirmed_writes": 0,
+    "avg_tokens_per_conversation": 146.3,
+    "outcome_breakdown": {
+      "reattempt": 170,
+      "address_update": 84,
+      "prepaid": 70,
+      "rto": 60,
+      "opt_out": 72,
+      "no_promise": 72,
+      "close_politely": 63,
+      "pending": 382,
+      "redirect": 27
+    },
+    "language_mix": {
+      "en": 587,
+      "hinglish": 166,
+      "hi": 142,
+      "ta": 105
+    }
+  }
+}

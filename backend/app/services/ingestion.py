@@ -23,10 +23,16 @@ def build_initial_greeting(
     awb: str,
     reason_code: str,
     language: str,
+    custom_template: str | None = None,
 ) -> str:
-    """Generate the first outbound message based on NDR reason_code and preferred_language (default en)."""
+    """Generate the first outbound message using brand greeting template (when customized) or localized reason template."""
     name = customer_name or "there"
     lang = language if language in {"en", "hi", "ta", "hinglish"} else "en"
+    if custom_template and custom_template.strip() and not custom_template.startswith("Hi {customer_name}, we tried delivering your {brand} order"):
+        try:
+            return custom_template.format(customer_name=name, brand=brand, awb=awb)
+        except Exception:
+            pass
 
     templates: dict[str, dict[str, str]] = {
         "CUSTOMER_NOT_REACHABLE": {
@@ -116,8 +122,11 @@ def upsert_ndr_event(db: Session, item: dict[str, Any], tms_api_key: str = "") -
     db.add(event)
 
     brand = item.get("brand", "Unknown")
-    if not db.get(BrandConfig, brand):
-        db.add(BrandConfig(brand=brand))
+    bc = db.get(BrandConfig, brand)
+    if not bc:
+        bc = BrandConfig(brand=brand)
+        db.add(bc)
+        db.flush()
 
     active_conv = (
         db.query(Conversation)
@@ -125,35 +134,58 @@ def upsert_ndr_event(db: Session, item: dict[str, Any], tms_api_key: str = "") -
         .first()
     )
     if not active_conv:
-        lang = customer.get("preferred_language") or "en"
-        conv = Conversation(
-            awb=awb,
-            tms_api_key=tms_api_key or settings.tms_api_key,
-            status="waiting_customer",
-            ai_enabled=True,
-            language=lang,
-            workflow_state={"workflow": reason_code, "current_step": "START", "pending_confirmation": False},
-        )
-        db.add(conv)
-        db.flush()
-        greeting = build_initial_greeting(
-            customer_name=customer.get("name", "there"),
-            brand=brand,
-            awb=awb,
-            reason_code=reason_code,
-            language=lang,
-        )
-        db.add(Message(conversation_id=conv.conversation_id, sender="ai", message_text=greeting, language=lang))
-        db.add(
-            ShipmentTimeline(
+        raw_lang = customer.get("preferred_language") or "en"
+        supported = bc.supported_languages or ["en", "hinglish", "hi", "ta"]
+        lang = raw_lang if raw_lang in supported else supported[0]
+        if not bc.active:
+            conv = Conversation(
                 awb=awb,
-                conversation_id=conv.conversation_id,
-                event_type="NDR_CREATED",
-                description=f"NDR attempt #{attempt_no}: {reason_code}",
-                event_metadata={"courier_remark": item.get("courier_remark", "")},
+                tms_api_key=tms_api_key or settings.tms_api_key,
+                status="pending_ops",
+                ai_enabled=False,
+                language=lang,
+                workflow_state={"workflow": reason_code, "current_step": "PAUSED_BRAND", "pending_confirmation": False},
             )
-        )
-        logger.info("[INGEST] Created conversation %s for AWB=%s reason=%s lang=%s", conv.conversation_id, awb, reason_code, lang)
+            db.add(conv)
+            db.flush()
+            db.add(
+                ShipmentTimeline(
+                    awb=awb,
+                    conversation_id=conv.conversation_id,
+                    event_type="NDR_CREATED_BRAND_PAUSED",
+                    description=f"Brand {brand} is paused; AI outreach skipped",
+                )
+            )
+        else:
+            conv = Conversation(
+                awb=awb,
+                tms_api_key=tms_api_key or settings.tms_api_key,
+                status="waiting_customer",
+                ai_enabled=True,
+                language=lang,
+                workflow_state={"workflow": reason_code, "current_step": "START", "pending_confirmation": False},
+            )
+            db.add(conv)
+            db.flush()
+            greeting = build_initial_greeting(
+                customer_name=customer.get("name", "there"),
+                brand=brand,
+                awb=awb,
+                reason_code=reason_code,
+                language=lang,
+                custom_template=bc.greeting,
+            )
+            db.add(Message(conversation_id=conv.conversation_id, sender="ai", message_text=greeting, language=lang))
+            db.add(
+                ShipmentTimeline(
+                    awb=awb,
+                    conversation_id=conv.conversation_id,
+                    event_type="NDR_CREATED",
+                    description=f"NDR attempt #{attempt_no}: {reason_code}",
+                    event_metadata={"courier_remark": item.get("courier_remark", "")},
+                )
+            )
+            logger.info("[INGEST] Created conversation %s for AWB=%s reason=%s lang=%s", conv.conversation_id, awb, reason_code, lang)
 
     db.commit()
     return True

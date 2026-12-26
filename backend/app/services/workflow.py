@@ -130,7 +130,7 @@ class WorkflowOrchestrator:
     async def process_customer_message(
         self, db: Session, conv: Conversation, user_message: str, *, skip_save_customer: bool = False, retry_attempt: int = 0
     ) -> dict[str, Any]:
-        if conv.status in {"closed", "opted_out"}:
+        if conv.status in {"closed", "opted_out", "resolved"}:
             return {"conversation_id": str(conv.conversation_id), "reply": None, "status": conv.status}
 
         # During human takeover: save the customer's message so ops sees it, without calling AI or TMS
@@ -142,7 +142,22 @@ class WorkflowOrchestrator:
 
         shipment = db.get(Shipment, conv.awb)
         brand = shipment.brand if shipment else "Dellivery"
+        bc = self._get_brand_config(db, brand)
         tms = TMSClient(api_key=conv.tms_api_key or None)
+
+        # Paused brand: save message for ops and do not invoke AI or TMS
+        if bc is not None and not bc.active:
+            self._add_message(db, conv, "customer", user_message, conv.language)
+            conv.status = "pending_ops"
+            conv.ai_enabled = False
+            conv.updated_at = _utcnow()
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": None, "status": conv.status}
+
+        brand_config_dict = (bc.configuration or {}) if bc else {}
+        allowed_actions = set(brand_config_dict["allowed_actions"]) if "allowed_actions" in brand_config_dict and brand_config_dict["allowed_actions"] is not None else None
+        supported_languages = (bc.supported_languages or ["en", "hinglish", "hi", "ta"]) if bc else ["en", "hinglish", "hi", "ta"]
+        brand_tone = brand_config_dict.get("tone", "friendly")
 
         state = dict(conv.workflow_state or {})
         if not skip_save_customer:
@@ -160,17 +175,46 @@ class WorkflowOrchestrator:
         )
         history = [{"sender": m.sender, "text": m.message_text} for m in history_rows]
 
+        # Release the pooled DB connection while waiting on external Gemini HTTP I/O
+        # so dozens of concurrent AI turns can run on a small PostgreSQL pool.
+        db.close()
+
         try:
             analysis, tokens, cost_inr = await self.ai.analyze_message(
-                user_message, state, brand, history=history
+                user_message, state, brand, history=history, tone=brand_tone
             )
         except GeminiAPIExhaustedError:
             if retry_attempt == 0:
                 enqueue_ai_retry(str(conv.conversation_id), user_message, attempt=1)
             raise
-        conv.language = analysis.language
+
+        # Re-attach the exact same ORM objects onto the session for the short write phase
+        db.add(conv)
+        if shipment is not None:
+            db.add(shipment)
+
+        # Enforce brand supported_languages (fallback to primary brand language)
+        reply_lang = analysis.language if analysis.language in supported_languages else supported_languages[0]
+        analysis = analysis.model_copy(update={"language": reply_lang})
+        conv.language = reply_lang
         conv.total_tokens = (conv.total_tokens or 0) + tokens
         conv.token_cost_inr = float(conv.token_cost_inr or 0) + cost_inr
+
+        def _reject_disabled_action(action_name: str) -> dict[str, Any]:
+            state["pending_confirmation"] = False
+            conv.workflow_state = state
+            conv.status = "pending_ops"
+            conv.ai_enabled = False
+            reply = _reply(
+                analysis.language,
+                f"Sorry, {action_name.replace('_', ' ')} is not enabled for {brand}. I'm passing your request to our support team.",
+                f"Maaf kijiye, {brand} ke liye {action_name.replace('_', ' ')} enabled nahi hai. Main yeh request hamari support team ko bhej raha hoon.",
+                f"माफ़ कीजिए, {brand} के लिए {action_name.replace('_', ' ')} उपलब्ध नहीं है। मैं यह अनुरोध हमारी सपोर्ट टीम को भेज रहा हूँ।",
+                f"மன்னிக்கவும், {brand} ஆர்டருக்கு இந்த வசதி இல்லை. எங்கள் ஆதரவுக் குழுவிற்கு அனுப்புகிறேன்.",
+            )
+            self._add_message(db, conv, "ai", reply, analysis.language)
+            db.commit()
+            return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
 
         # 1. Global STOP rule
         if analysis.intent == "STOP":
@@ -227,6 +271,8 @@ class WorkflowOrchestrator:
 
         # 4. Not my order / RTO confirmation
         if analysis.intent == "NOT_MY_ORDER":
+            if allowed_actions is not None and "rto" not in allowed_actions:
+                return _reject_disabled_action("rto")
             state["pending_confirmation"] = True
             state["pending_action"] = "rto"
             state["rto_reason"] = analysis.extracted_fields.rto_reason or "customer_never_ordered"
@@ -242,10 +288,12 @@ class WorkflowOrchestrator:
             db.commit()
             return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
 
-        # 5. Confirmed pending action -> Execute TMS write
+        # 5. Confirmed pending action -> Check brand allowed_actions, then execute TMS write
         if state.get("pending_confirmation") and analysis.customer_confirmation:
             action = state.get("pending_action")
             payload = state.get("pending_payload", {})
+            if allowed_actions is not None and action not in allowed_actions:
+                return _reject_disabled_action(action)
             ok = True
             if conv.tms_api_key and action in {"reattempt", "address_update", "prepaid", "rto"}:
                 ok, _ = await self._execute_tms_write(db, conv, action, payload, tms)
@@ -317,6 +365,8 @@ class WorkflowOrchestrator:
 
         # 6. Slot extraction (reattempt)
         if analysis.intent == "DELIVERY_SLOT_REQUEST":
+            if allowed_actions is not None and "reattempt" not in allowed_actions:
+                return _reject_disabled_action("reattempt")
             target_date: date | None = None
             if analysis.extracted_fields.date:
                 try:
@@ -327,6 +377,8 @@ class WorkflowOrchestrator:
                             analysis.language,
                             f"Sorry, {parsed_date.isoformat()} isn't available (must be today to +3 days IST, no Sundays). Please pick from: {allowed}.",
                             f"Maaf kijiye, {parsed_date.isoformat()} available nahi hai (aaj se +3 din IST, Sunday nahi). Kripya inmein se chunein: {allowed}.",
+                            f"माफ़ कीजिए, {parsed_date.isoformat()} उपलब्ध नहीं है (आज से +3 दिन IST, रविवार नहीं)। कृपया चुनें: {allowed}।",
+                            f"மன்னிக்கவும், {parsed_date.isoformat()} கிடைக்காது (இன்றிலிருந்து +3 நாட்கள் IST, ஞாயிறு இல்லை). தேர்ந்தெடுக்கவும்: {allowed}.",
                         )
                         self._add_message(db, conv, "ai", reply, analysis.language)
                         db.commit()
@@ -343,6 +395,8 @@ class WorkflowOrchestrator:
                     analysis.language,
                     f"Sorry, {target_date.isoformat()} isn't available (must be today to +3 days IST, no Sundays). Please pick from: {allowed}.",
                     f"Maaf kijiye, {target_date.isoformat()} available nahi hai (aaj se +3 din IST, Sunday nahi). Kripya inmein se chunein: {allowed}.",
+                    f"माफ़ कीजिए, {target_date.isoformat()} उपलब्ध नहीं है (आज से +3 दिन IST, रविवार नहीं)। कृपया चुनें: {allowed}।",
+                    f"மன்னிக்கவும், {target_date.isoformat()} கிடைக்காது (இன்றிலிருந்து +3 நாட்கள் IST, ஞாயிறு இல்லை). தேர்ந்தெடுக்கவும்: {allowed}.",
                 )
                 self._add_message(db, conv, "ai", reply, analysis.language)
                 db.commit()
@@ -366,7 +420,22 @@ class WorkflowOrchestrator:
 
         # 7. Address extraction
         if analysis.intent == "ADDRESS_CORRECTION":
+            if allowed_actions is not None and "address_update" not in allowed_actions:
+                return _reject_disabled_action("address_update")
             f = analysis.extracted_fields
+            line1 = (f.address_line1 or "").strip()
+            pincode = (f.pincode or "").strip()
+            if not line1 or not (len(pincode) == 6 and pincode.isdigit()):
+                reply = _reply(
+                    analysis.language,
+                    "Please share a complete address with house/flat number, a nearby landmark, and a valid 6-digit pincode.",
+                    "Kripya apna poora address (house/flat number, landmark) aur sahi 6-digit pincode bhejein.",
+                    "कृपया पूरा पता (मकान/फ्लैट नंबर, लैंडमार्क) और सही 6 अंकों का पिनकोड भेजें।",
+                    "வீட்டு எண், அடையாளம் மற்றும் சரியான 6 இலக்க பின்கோடை அனுப்பவும்.",
+                )
+                self._add_message(db, conv, "ai", reply, analysis.language)
+                db.commit()
+                return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
             city = f.city or (shipment.address.get("city", "") if shipment and shipment.address else "")
             if f.pincode and conv.tms_api_key:
                 try:
@@ -403,6 +472,8 @@ class WorkflowOrchestrator:
 
         # 8. Prepaid conversion
         if analysis.intent == "PREPAID_CONVERSION_REQUEST":
+            if allowed_actions is not None and "prepaid" not in allowed_actions:
+                return _reject_disabled_action("prepaid")
             state["pending_confirmation"] = True
             state["pending_action"] = "prepaid"
             state["pending_payload"] = {"mode": "prepaid"}

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import time
@@ -20,7 +21,10 @@ class GeminiAPIExhaustedError(RuntimeError):
 class AIService:
     def __init__(self) -> None:
         self._key_index = 0
-        self._cooldown_until: dict[int, float] = {}
+        # Per-(key_index, model_name) cooldown so one bad/unavailable model never poisons a healthy key
+        self._cooldown_until: dict[tuple[int, str], float] = {}
+        # Global key cooldown ONLY for auth/permission failures (e.g. 403 leaked/invalid key)
+        self._key_cooldown_until: dict[int, float] = {}
 
     async def analyze_message(
         self,
@@ -28,6 +32,7 @@ class AIService:
         workflow_state: dict[str, Any],
         brand: str,
         history: list[dict[str, str]] | None = None,
+        tone: str | None = None,
     ) -> tuple[AIAnalysisResult, int, float]:
         """Returns (AIAnalysisResult, total_tokens, cost_inr). Always masks PII before LLM."""
         safe_message = mask_pii(message)
@@ -50,19 +55,20 @@ class AIService:
             "Use the conversation history and latest customer message to classify intent into JSON matching the schema. "
             "Never invent pincodes, addresses, or confirmations. "
             "Detect language as one of: en, hinglish, hi, ta.\n"
-            f"Brand: {brand}\n"
+            f"Brand: {brand} (tone: {tone or 'friendly'})\n"
             f"Workflow state: {json.dumps(workflow_state)}\n"
             f"Conversation history: {json.dumps(safe_history)}\n"
             f"Latest customer message: {safe_message}\n"
         )
 
-        # Model waterfall: automatically fail over to backup Gemini models on 503 capacity spikes
+        # Model waterfall (v1beta required for JSON mode on newer/lite models)
         model_waterfall = list(
             dict.fromkeys(
                 [
                     settings.gemini_model,
                     "gemini-2.5-flash-lite",
-                    "gemini-2.0-flash",
+                    "gemini-3-flash-preview",
+                    "gemini-3.5-flash-lite",
                 ]
             )
         )
@@ -74,22 +80,29 @@ class AIService:
         for model_name in model_waterfall:
             for attempt in range(num_keys):
                 idx = (start_idx + attempt) % num_keys
-                if self._cooldown_until.get(idx, 0.0) > now:
+                if self._key_cooldown_until.get(idx, 0.0) > now:
+                    continue
+                pair = (idx, model_name)
+                if self._cooldown_until.get(pair, 0.0) > now:
                     continue
                 api_key = keys[idx]
                 try:
-                    client = genai.Client(api_key=api_key)
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=AIAnalysisResult,
-                            temperature=0.0,
-                        ),
-                    )
+                    def _call_gemini(key: str = api_key, model: str = model_name):
+                        client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
+                        return client.models.generate_content(
+                            model=model,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                response_schema=AIAnalysisResult,
+                                temperature=0.0,
+                            ),
+                        )
+
+                    response = await asyncio.to_thread(_call_gemini)
                     self._key_index = (idx + 1) % num_keys
-                    self._cooldown_until.pop(idx, None)
+                    self._cooldown_until.pop(pair, None)
+                    self._key_cooldown_until.pop(idx, None)
                     parsed = AIAnalysisResult.model_validate_json(response.text or "{}")
                     usage = getattr(response, "usage_metadata", None)
                     total_tokens = int(getattr(usage, "total_token_count", 0) or 0)
@@ -103,16 +116,24 @@ class AIService:
                     last_error = exc
                     msg = str(exc)
                     if "503" in msg or "UNAVAILABLE" in msg:
-                        # Capacity spike is per-model; keep the key active and move to the next model
+                        # Capacity spike is per-model; short cooldown on this (key, model) and move to next model
+                        self._cooldown_until[pair] = time.monotonic() + 10.0
                         logger.warning("[AI] Model %s overloaded (503), trying next model in waterfall", model_name)
                         break
                     elif "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-                        self._cooldown_until[idx] = time.monotonic() + 30.0
-                        logger.warning("[AI] Gemini key #%d/%d hit 429 (cooldown 30s)", idx + 1, num_keys)
+                        self._cooldown_until[pair] = time.monotonic() + 30.0
+                        logger.warning("[AI] Gemini key #%d/%d on %s hit 429 (cooldown 30s)", idx + 1, num_keys, model_name)
+                    elif "403" in msg or "PERMISSION_DENIED" in msg or "API_KEY_INVALID" in msg:
+                        self._key_cooldown_until[idx] = time.monotonic() + 300.0
+                        logger.warning("[AI] Gemini key #%d/%d auth error (key cooldown 300s): %s", idx + 1, num_keys, exc)
+                    elif "404" in msg or "NOT_FOUND" in msg:
+                        # Model unavailable for this key/account; isolate only this (key, model) pair
+                        self._cooldown_until[pair] = time.monotonic() + 3600.0
+                        logger.warning("[AI] Model %s not available on key #%d/%d (pair cooldown 3600s)", model_name, idx + 1, num_keys)
                     else:
-                        self._cooldown_until[idx] = time.monotonic() + 300.0
+                        self._cooldown_until[pair] = time.monotonic() + 120.0
                         logger.warning(
-                            "[AI] Gemini key #%d/%d failed on %s (cooldown 300s): %s",
+                            "[AI] Gemini key #%d/%d failed on %s (pair cooldown 120s): %s",
                             idx + 1, num_keys, model_name, exc,
                         )
 

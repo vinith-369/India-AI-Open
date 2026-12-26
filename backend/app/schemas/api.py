@@ -83,6 +83,38 @@ class TimelineOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class BrandRescueStatOut(BaseModel):
+    brand: str
+    total: int
+    rescued: int
+    rescue_rate: float
+    active: bool = True
+
+
+class DashboardInsightsOut(BaseModel):
+    window: str = "all"
+    ai_only_resolution_rate: float = 0.0
+    resolution_rate: float = 0.0
+    customer_response_rate: float = 0.0
+    no_response_rate: float = 0.0
+    replied_count: int = 0
+    rescue_rate_of_replied: float = 0.0
+    rto_cost_avoided_inr: float = 0.0
+    avg_customer_turns_to_resolve: float = 0.0
+    rto_rate: float = 0.0
+    tms_write_success_rate: float = 0.0
+    tms_unconfirmed_writes: int = 0
+    avg_tokens_per_conversation: float = 0.0
+    ai_retry_queue_depth: int = 0
+    reminded_count: int = 0
+    replied_after_reminder: int = 0
+    reminder_lift_rate: float = 0.0
+    escalation_breakdown: dict[str, int] = Field(default_factory=dict)
+    rescue_by_brand: list[BrandRescueStatOut] = Field(default_factory=list)
+    outcome_breakdown: dict[str, int] = Field(default_factory=dict)
+    language_mix: dict[str, int] = Field(default_factory=dict)
+
+
 class DashboardMetricsOut(BaseModel):
     total_ndrs: int
     contacted: int
@@ -96,3 +128,23 @@ class DashboardMetricsOut(BaseModel):
     human_takeover_rate: float
     cod_value_rescued_inr: float
     rescue_rate_by_reason: dict[str, float]
+    insights: DashboardInsightsOut = Field(default_factory=DashboardInsightsOut)
+
+
+class BrandConfigOut(BaseModel):
+    brand: str
+    greeting: str
+    supported_languages: list[str]
+    reminder_minutes: int
+    configuration: dict[str, Any]
+    active: bool
+
+    model_config = {"from_attributes": True}
+
+
+class BrandConfigUpdate(BaseModel):
+    greeting: str | None = None
+    supported_languages: list[str] | None = None
+    reminder_minutes: int | None = Field(default=None, ge=5, le=1440)
+    configuration: dict[str, Any] | None = None
+    active: bool | None = None

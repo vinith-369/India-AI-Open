@@ -1,7 +1,7 @@
 import logging
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,16 +17,28 @@ logger = logging.getLogger("ndr_rescue.api")
 
 from app.core.config import settings
 from app.core.database import Base, engine, get_db
-from app.core.redis_client import get_cached_metrics, invalidate_metrics_cache, set_cached_metrics
+from app.core.redis_client import (
+    get_ai_retry_queue_depth,
+    get_cached_metrics,
+    invalidate_metrics_cache,
+    set_cached_metrics,
+)
 from app.models.models import (
+    BrandConfig,
     Conversation,
     Message,
     NDREvent,
+    ReminderJob,
     Shipment,
     ShipmentTimeline,
+    TMSOperation,
 )
 from app.schemas.api import (
+    BrandConfigOut,
+    BrandConfigUpdate,
+    BrandRescueStatOut,
     ConversationOut,
+    DashboardInsightsOut,
     DashboardMetricsOut,
     EvalCreateConversationRequest,
     OpsReplyRequest,
@@ -176,9 +188,162 @@ async def eval_send_message(
     return {"messages": [{"text": reply}] if reply else []}
 
 
+RTO_COST_MIDPOINT_INR = 175.0
+
+
+def _window_cutoff(window: str) -> datetime | None:
+    now = datetime.now(timezone.utc)
+    if window == "today":
+        # IST midnight (UTC+05:30)
+        ist_now = now + timedelta(hours=5, minutes=30)
+        ist_midnight = ist_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return ist_midnight - timedelta(hours=5, minutes=30)
+    if window == "24h":
+        return now - timedelta(hours=24)
+    if window == "7d":
+        return now - timedelta(days=7)
+    return None
+
+
+def compute_dashboard_insights(db: Session, window: str = "all") -> DashboardInsightsOut:
+    """DB-agnostic operational insights (runs on both PostgreSQL and SQLite)."""
+    cutoff = _window_cutoff(window)
+    conv_q = db.query(
+        Conversation.conversation_id,
+        Conversation.awb,
+        Conversation.status,
+        Conversation.outcome,
+        Conversation.ai_enabled,
+        Conversation.language,
+        Conversation.total_tokens,
+        Conversation.workflow_state,
+    )
+    if cutoff is not None:
+        conv_q = conv_q.filter(Conversation.created_at >= cutoff)
+    convs = conv_q.all()
+    conv_ids = {c.conversation_id for c in convs}
+    contacted = len(convs)
+    resolved_ids = {c.conversation_id for c in convs if c.status == "resolved"}
+    resolved_count = len(resolved_ids)
+    ai_only_resolved = sum(1 for c in convs if c.status == "resolved" and c.ai_enabled)
+    rescued_count = sum(1 for c in convs if c.outcome in {"reattempt", "address_update", "prepaid"})
+    rto_count = sum(1 for c in convs if c.outcome == "rto")
+    total_tokens = sum(int(c.total_tokens or 0) for c in convs)
+
+    outcome_breakdown: dict[str, int] = {}
+    language_mix: dict[str, int] = {}
+    escalation_breakdown: dict[str, int] = {}
+    for c in convs:
+        out_key = c.outcome or "pending"
+        outcome_breakdown[out_key] = outcome_breakdown.get(out_key, 0) + 1
+        lang_key = c.language or "unknown"
+        language_mix[lang_key] = language_mix.get(lang_key, 0) + 1
+        if c.status == "pending_ops" or not c.ai_enabled:
+            wf_step = (c.workflow_state or {}).get("current_step")
+            if c.outcome == "close_politely":
+                esc = "abuse"
+            elif c.outcome == "ai_retry_exhausted":
+                esc = "ai_retry_exhausted"
+            elif c.outcome in {"reattempt", "address_update", "prepaid", "rto"} and c.status == "pending_ops":
+                esc = "tms_unconfirmed"
+            elif wf_step == "PAUSED_BRAND":
+                esc = "paused_brand"
+            else:
+                esc = "human_takeover"
+            escalation_breakdown[esc] = escalation_breakdown.get(esc, 0) + 1
+
+    # Count customer messages per conversation (scoped to window's conversations)
+    cust_msg_q = db.query(Message.conversation_id, func.count(Message.message_id), func.max(Message.created_at)).filter(
+        Message.sender == "customer"
+    )
+    if cutoff is not None and conv_ids:
+        cust_msg_q = cust_msg_q.filter(Message.conversation_id.in_(conv_ids))
+    cust_msg_rows = cust_msg_q.group_by(Message.conversation_id).all() if (cutoff is None or conv_ids) else []
+    cust_turns_by_conv = {row[0]: int(row[1]) for row in cust_msg_rows}
+    last_cust_by_conv = {row[0]: row[2] for row in cust_msg_rows}
+    responded_count = len(cust_turns_by_conv)
+    resolved_turns = [cust_turns_by_conv.get(cid, 0) for cid in resolved_ids]
+    avg_turns = round(sum(resolved_turns) / len(resolved_turns), 2) if resolved_turns else 0.0
+
+    # Reminder lift (customers who replied after their 3h reminder was sent)
+    rem_q = db.query(ReminderJob.conversation_id, ReminderJob.sent_at).filter(ReminderJob.sent_at.is_not(None))
+    if cutoff is not None and conv_ids:
+        rem_q = rem_q.filter(ReminderJob.conversation_id.in_(conv_ids))
+    rem_rows = rem_q.all() if (cutoff is None or conv_ids) else []
+    reminded_count = len(rem_rows)
+    replied_after_reminder = 0
+    for cid, sent_at in rem_rows:
+        last_ct = last_cust_by_conv.get(cid)
+        if last_ct is not None and sent_at is not None and last_ct > sent_at:
+            replied_after_reminder += 1
+
+    # TMS write success & unconfirmed count
+    op_q = db.query(TMSOperation.status, func.count(TMSOperation.id))
+    if cutoff is not None and conv_ids:
+        op_q = op_q.filter(TMSOperation.conversation_id.in_(conv_ids))
+    op_rows = op_q.group_by(TMSOperation.status).all() if (cutoff is None or conv_ids) else []
+    op_counts = {row[0]: int(row[1]) for row in op_rows}
+    total_ops = sum(op_counts.values())
+    success_ops = op_counts.get("success", 0)
+    unknown_ops = op_counts.get("unknown", 0)
+
+    # Rescue by brand (joined with brand_configs active flag)
+    awb_list = {c.awb for c in convs}
+    ship_rows = (
+        db.query(Shipment.awb, Shipment.brand).filter(Shipment.awb.in_(awb_list)).all() if awb_list else []
+    )
+    brand_by_awb = {r[0]: r[1] for r in ship_rows}
+    active_by_brand = {bc.brand: bool(bc.active) for bc in db.query(BrandConfig.brand, BrandConfig.active).all()}
+    brand_totals: dict[str, dict[str, int]] = {}
+    for c in convs:
+        b = brand_by_awb.get(c.awb, "Unknown")
+        entry = brand_totals.setdefault(b, {"total": 0, "rescued": 0})
+        entry["total"] += 1
+        if c.outcome in {"reattempt", "address_update", "prepaid"}:
+            entry["rescued"] += 1
+    rescue_by_brand = [
+        BrandRescueStatOut(
+            brand=b,
+            total=stats["total"],
+            rescued=stats["rescued"],
+            rescue_rate=round((stats["rescued"] / stats["total"]) * 100, 1) if stats["total"] else 0.0,
+            active=active_by_brand.get(b, True),
+        )
+        for b, stats in sorted(brand_totals.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
+    ]
+
+    customer_response_rate = round((responded_count / contacted) * 100, 1) if contacted else 0.0
+    return DashboardInsightsOut(
+        window=window,
+        ai_only_resolution_rate=round((ai_only_resolved / contacted) * 100, 1) if contacted else 0.0,
+        resolution_rate=round((resolved_count / contacted) * 100, 1) if contacted else 0.0,
+        customer_response_rate=customer_response_rate,
+        no_response_rate=round(100.0 - customer_response_rate, 1) if contacted else 0.0,
+        replied_count=responded_count,
+        rescue_rate_of_replied=round((rescued_count / responded_count) * 100, 1) if responded_count else 0.0,
+        rto_cost_avoided_inr=round(rescued_count * RTO_COST_MIDPOINT_INR, 2),
+        avg_customer_turns_to_resolve=avg_turns,
+        rto_rate=round((rto_count / contacted) * 100, 1) if contacted else 0.0,
+        tms_write_success_rate=round((success_ops / total_ops) * 100, 1) if total_ops else 0.0,
+        tms_unconfirmed_writes=unknown_ops,
+        avg_tokens_per_conversation=round(total_tokens / contacted, 1) if contacted else 0.0,
+        ai_retry_queue_depth=get_ai_retry_queue_depth(),
+        reminded_count=reminded_count,
+        replied_after_reminder=replied_after_reminder,
+        reminder_lift_rate=round((replied_after_reminder / reminded_count) * 100, 1) if reminded_count else 0.0,
+        escalation_breakdown=escalation_breakdown,
+        rescue_by_brand=rescue_by_brand,
+        outcome_breakdown=outcome_breakdown,
+        language_mix=language_mix,
+    )
+
+
 # --- Ops Console APIs ---
 @app.get("/api/ops/dashboard/metrics", response_model=DashboardMetricsOut)
-def get_dashboard_metrics(db: Session = Depends(get_db)):
+def get_dashboard_metrics(window: str = "all", db: Session = Depends(get_db)):
+    if window not in {"all", "today", "24h", "7d"}:
+        window = "all"
+    cutoff = _window_cutoff(window)
     # Single PostgreSQL query computes all dashboard KPIs inside the DB and returns 1 summary row
     sql = text(
         """
@@ -197,9 +362,12 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
                     0
                 )::float AS avg_minutes
             FROM conversations
+            WHERE (CAST(:cutoff AS timestamptz) IS NULL OR created_at >= CAST(:cutoff AS timestamptz))
         ),
         ndr_stats AS (
-            SELECT COUNT(*)::int AS total_ndrs FROM ndr_events
+            SELECT COUNT(*)::int AS total_ndrs
+            FROM ndr_events
+            WHERE (CAST(:cutoff AS timestamptz) IS NULL OR attempted_at >= CAST(:cutoff AS timestamptz))
         ),
         cod_stats AS (
             SELECT COALESCE(SUM(s.cod_amount), 0)::float AS cod_value_rescued
@@ -208,6 +376,7 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
                 SELECT 1 FROM conversations c
                 WHERE c.awb = s.awb
                   AND c.outcome IN ('reattempt', 'address_update', 'prepaid')
+                  AND (CAST(:cutoff AS timestamptz) IS NULL OR c.created_at >= CAST(:cutoff AS timestamptz))
             )
         ),
         reason_stats AS (
@@ -216,6 +385,7 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
                 COUNT(*)::int AS total,
                 COUNT(*) FILTER (WHERE outcome IN ('reattempt', 'address_update', 'prepaid'))::int AS rescued
             FROM conversations
+            WHERE (CAST(:cutoff AS timestamptz) IS NULL OR created_at >= CAST(:cutoff AS timestamptz))
             GROUP BY 1
         )
         SELECT
@@ -241,7 +411,7 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
         CROSS JOIN cod_stats cs
         """
     )
-    row = db.execute(sql).mappings().one()
+    row = db.execute(sql, {"cutoff": cutoff}).mappings().one()
 
     contacted = row["contacted"]
     rescued = row["rescued"]
@@ -263,6 +433,7 @@ def get_dashboard_metrics(db: Session = Depends(get_db)):
         human_takeover_rate=round((row["human_takeover_count"] / contacted) * 100, 1) if contacted else 0.0,
         cod_value_rescued_inr=round(float(row["cod_value_rescued"] or 0), 2),
         rescue_rate_by_reason=rescue_rate_by_reason,
+        insights=compute_dashboard_insights(db, window=window),
     )
 
 
@@ -356,6 +527,31 @@ def get_shipment_timeline(awb: str, db: Session = Depends(get_db)):
         .order_by(ShipmentTimeline.occurred_at.asc())
         .all()
     )
+
+
+@app.get("/api/ops/brands", response_model=list[BrandConfigOut])
+def list_brand_configs(db: Session = Depends(get_db)):
+    return db.query(BrandConfig).order_by(BrandConfig.brand.asc()).all()
+
+
+@app.put("/api/ops/brands/{brand}", response_model=BrandConfigOut)
+def update_brand_config(brand: str, body: BrandConfigUpdate, db: Session = Depends(get_db)):
+    bc = db.get(BrandConfig, brand)
+    if not bc:
+        raise HTTPException(status_code=404, detail=f"Brand config not found for {brand}")
+    if body.greeting is not None:
+        bc.greeting = body.greeting
+    if body.supported_languages is not None:
+        bc.supported_languages = body.supported_languages
+    if body.reminder_minutes is not None:
+        bc.reminder_minutes = body.reminder_minutes
+    if body.configuration is not None:
+        bc.configuration = body.configuration
+    if body.active is not None:
+        bc.active = body.active
+    db.commit()
+    db.refresh(bc)
+    return bc
 
 
 @app.post("/api/ops/sync")

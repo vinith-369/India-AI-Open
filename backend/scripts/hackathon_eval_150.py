@@ -39,7 +39,7 @@ class StubAI:
         self._seq = list(seq)
         self._i = 0
 
-    async def analyze_message(self, message, workflow_state, brand, history=None):
+    async def analyze_message(self, message, workflow_state, brand, history=None, tone=None):
         res = self._seq[min(self._i, len(self._seq) - 1)]
         self._i += 1
         return res, 100, 0.0015

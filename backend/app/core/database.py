@@ -10,14 +10,25 @@ if database_url.startswith("postgresql://"):
     database_url = database_url.replace("postgresql://", "postgresql+psycopg2://", 1)
 
 connect_args = {}
+engine_kwargs = {"pool_pre_ping": True, "future": True}
 if database_url.startswith("sqlite"):
     connect_args["check_same_thread"] = False
+else:
+    # Keep total client connections below Supabase Session Pooler's 15-client cap
+    # and recycle idle connections before SSL drops.
+    engine_kwargs.update(
+        {
+            "pool_size": 10,
+            "max_overflow": 4,
+            "pool_timeout": 30,
+            "pool_recycle": 180,
+        }
+    )
 
 engine = create_engine(
     database_url,
-    pool_pre_ping=True,
-    future=True,
     connect_args=connect_args,
+    **engine_kwargs,
 )
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
