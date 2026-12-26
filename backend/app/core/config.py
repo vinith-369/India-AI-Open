@@ -1,4 +1,7 @@
+from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+load_dotenv()
 
 
 class Settings(BaseSettings):
@@ -25,7 +28,25 @@ class Settings(BaseSettings):
 
     @property
     def gemini_key_list(self) -> list[str]:
-        return [k.strip() for k in self.gemini_api_keys.split(",") if k.strip()]
+        import os
+        import re
+
+        numbered: list[tuple[int, str]] = []
+        for env_name, env_val in os.environ.items():
+            match = re.fullmatch(r"GEMINI_API_KEY(\d+)", env_name)
+            if match and env_val.strip():
+                numbered.append((int(match.group(1)), env_val.strip()))
+        if numbered:
+            numbered.sort(key=lambda item: item[0])
+            return [val for _, val in numbered]
+
+        # Also support single GEMINI_API_KEY or legacy comma-separated GEMINI_API_KEYS
+        keys: list[str] = []
+        single = os.environ.get("GEMINI_API_KEY", "").strip()
+        if single:
+            keys.append(single)
+        keys.extend(k.strip() for k in self.gemini_api_keys.split(",") if k.strip())
+        return list(dict.fromkeys(keys))
 
 
 settings = Settings()
