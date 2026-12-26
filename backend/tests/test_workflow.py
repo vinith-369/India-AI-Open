@@ -406,6 +406,14 @@ def test_metrics_endpoint_sqlite_and_cache_and_reminder_timeline():
         ))
         conv = _make_conv(db, "AWB-MET-1", "CUSTOMER_NOT_REACHABLE", "hi")
         conv.updated_at = datetime.now(timezone.utc) - timedelta(hours=4)
+        # Seed three skewed resolved threads (10m, 20m, 600m) -> median 20.0m, mean 210.0m
+        base_time = datetime.now(timezone.utc) - timedelta(hours=12)
+        for i, mins in enumerate((10, 20, 600), start=1):
+            c = _make_conv(db, f"AWB-MED-{i}", "CUSTOMER_NOT_REACHABLE", "en")
+            c.status = "resolved"
+            c.outcome = "reattempt"
+            c.created_at = base_time
+            c.resolved_at = base_time + timedelta(minutes=mins)
         db.commit()
 
         run_reminder_job()
@@ -418,7 +426,9 @@ def test_metrics_endpoint_sqlite_and_cache_and_reminder_timeline():
         assert resp.status_code == 200
         data = resp.json()
         assert data["total_ndrs"] == 1
-        assert data["contacted"] == 1
+        assert data["contacted"] == 4
+        assert data["median_time_to_resolve_minutes"] == 20.0
+        assert data["avg_time_to_resolve_minutes"] == 210.0
         assert get_cached_metrics("all") is not None
     finally:
         db.close()

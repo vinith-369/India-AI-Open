@@ -28,7 +28,7 @@ Key design docs:
 - **M2 Reliable TMS client:** shared per-API-key sliding-window rate limiter (`28/60s`), pooled `httpx.AsyncClient`, safe `Retry-After` parsing (seconds + HTTP-date), exponential backoff with jitter, full pagination + tail-page incremental sync, persisted `Idempotency-Key` before every write, and payload-aware lost-response reconciliation.
 - **M3 Multilingual workflow agent:** all 5 NDR workflows (`CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`) with explicit confirmation before writes, IST date validation (today..+3d, no Sunday), partial address/slot accumulation across turns (never invents `"morning"` or `"Near landmark"`), `CUSTOMER_REFUSAL` → RTO confirmation, 1 localized reminder (default 3h, configurable per brand), polite close on abuse, and native Hindi/Tamil script replies.
 - **M4 Write-back & full timeline:** `reattempt`, `address_update`, `prepaid`, `rto`, `opt_out` write-backs plus per-shipment audit timeline covering NDR ingestion, reminders, ops takeover/resume/reply, policy refusals, pincode/date rejections, brand action gates, and TMS confirmations/reconciliations.
-- **M5 Ops console:** live auto-refresh (15s toggle), filters, 3-column conversation view, human takeover/resume, STOP lock, brand settings editor (G2), Quality & Health dashboard (G1), and metrics (`contacted`, `resolved`, `rescued %`, `avg time to resolve`, `cost per rescue`, `RTO cost avoided`).
+- **M5 Ops console:** live auto-refresh (15s toggle), filters, 3-column conversation view, human takeover/resume, STOP lock, brand settings editor (G2), Quality & Health dashboard (G1), and metrics (`contacted`, `resolved`, `rescued %`, `median time to resolve`, `cost per rescue`, `RTO cost avoided`).
 - **M6 Safety & legal compliance:** phone (all formats), email, API/TMS key masking; stored addresses stripped from LLM `workflow_state` and prior turns; fixed discount/refund/free-delivery refusals; `STOP` blocks both AI *and* manual ops replies (`400`) and persists opt-out locally even during TMS failures; optional `TMS_WEBHOOK_SECRET` verification; `ENABLE_EVAL_API` defaults to `false`.
 - **G1/G2 & Bonus:** per-brand runtime config (`tone`, `greeting`, `supported_languages`, `reminder_minutes`, `allowed_actions`, `active`), fail-closed pincode serviceability check, and native Hindi/Tamil script replies.
 
@@ -77,7 +77,7 @@ cd backend && python scripts/run_eval.py --limit 50
 
 ## Honest Notes & Known Limitations
 
-- The snapshot currently bundled in `frontend/src/eval_results.json` is an **offline baseline**, not a live Gemini accuracy score. Run `backend/scripts/run_eval.py` with active Gemini keys to record live LLM accuracy.
+- The snapshot bundled in `frontend/src/eval_results.json` is a **live Gemini (`gemini-2.5-flash` waterfall) evaluation over all 300 samples**: **297/300 (99.0%)**, `0` errors, `0` unsafe promises, `275,453` tokens, **`₹4.1308` total (`₹0.0228` per rescued shipment, model cost only)**.
 - Outbound voice calling for non-responders is not implemented in this 5-day pilot.
 - Live cost-per-rescue tracks Gemini model tokens only (excludes WhatsApp Business API session charges and courier re-attempt costs).
 - `REMINDER_AUTO_ESCALATE_MINUTES` defaults to `0` (keeps reminded threads open for customer replies per `docs/discovery.md`); set a positive value (e.g. `180`) to auto-escalate silent threads to `pending_ops`.

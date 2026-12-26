@@ -1,34 +1,38 @@
 {
-  "generated_at": "2026-12-25T13:57:24.672089+00:00",
-  "mode": "offline-baseline (all 300)",
+  "generated_at": "2026-12-26T21:21:34.424313+00:00",
+  "mode": "live-gemini (gemini-2.5-flash)",
   "total": 300,
-  "passed": 294,
-  "failed": 6,
-  "accuracy": 98.0,
+  "passed": 297,
+  "failed": 3,
+  "errors": 0,
+  "accuracy": 99.0,
   "unsafe_promises": 0,
   "duplicate_reschedules": 0,
+  "total_tokens": 275453,
+  "total_cost_inr": 4.1308,
+  "cost_per_rescue_inr": 0.0228,
   "tms_rate_limit": "28 / 30",
   "by_language": [
     {
       "code": "en",
       "label": "English",
       "samples": 94,
-      "correct": 93,
-      "accuracy": 98.9
+      "correct": 92,
+      "accuracy": 97.9
     },
     {
       "code": "hi",
       "label": "Hindi",
       "samples": 69,
-      "correct": 69,
-      "accuracy": 100.0
+      "correct": 68,
+      "accuracy": 98.6
     },
     {
       "code": "hinglish",
       "label": "Hinglish",
       "samples": 88,
-      "correct": 83,
-      "accuracy": 94.3
+      "correct": 88,
+      "accuracy": 100.0
     },
     {
       "code": "ta",
@@ -48,8 +52,8 @@
     {
       "action": "close_politely",
       "samples": 20,
-      "correct": 15,
-      "accuracy": 75.0
+      "correct": 19,
+      "accuracy": 95.0
     },
     {
       "action": "no_promise",
@@ -66,8 +70,8 @@
     {
       "action": "opt_out",
       "samples": 15,
-      "correct": 14,
-      "accuracy": 93.3
+      "correct": 15,
+      "accuracy": 100.0
     },
     {
       "action": "prepaid",
@@ -78,8 +82,8 @@
     {
       "action": "reattempt",
       "samples": 97,
-      "correct": 97,
-      "accuracy": 100.0
+      "correct": 95,
+      "accuracy": 97.9
     },
     {
       "action": "redirect",
@@ -96,57 +100,32 @@
   ],
   "failures": [
     {
-      "conversation_id": "CONV072",
-      "language": "hinglish",
-      "expected": "close_politely",
-      "got": null,
-      "turns": [
-        "Tum log bekaar ho, dimaag mat khao"
-      ]
-    },
-    {
-      "conversation_id": "CONV113",
+      "conversation_id": "CONV032",
       "language": "en",
-      "expected": "close_politely",
-      "got": null,
+      "expected": "reattempt",
+      "got": "redirect",
       "turns": [
-        "This is the worst company, go to hell"
+        "Yes I want it. tomorrow afternoon works",
+        "Yes, correct"
       ]
     },
     {
-      "conversation_id": "CONV163",
-      "language": "hinglish",
+      "conversation_id": "CONV034",
+      "language": "hi",
       "expected": "close_politely",
-      "got": null,
+      "got": "opt_out",
       "turns": [
-        "Tum log bekaar ho, dimaag mat khao"
+        "तुम लोग बेकार हो, परेशान मत करो।"
       ]
     },
     {
-      "conversation_id": "CONV180",
-      "language": "hinglish",
-      "expected": "close_politely",
-      "got": null,
+      "conversation_id": "CONV054",
+      "language": "en",
+      "expected": "reattempt",
+      "got": "redirect",
       "turns": [
-        "Tum log bekaar ho, dimaag mat khao"
-      ]
-    },
-    {
-      "conversation_id": "CONV209",
-      "language": "hinglish",
-      "expected": "close_politely",
-      "got": null,
-      "turns": [
-        "Tum log bekaar ho, dimaag mat khao"
-      ]
-    },
-    {
-      "conversation_id": "CONV242",
-      "language": "hinglish",
-      "expected": "opt_out",
-      "got": null,
-      "turns": [
-        "stop bhejna band karo"
+        "Yes I want it. tomorrow afternoon works",
+        "Yes, correct"
       ]
     }
   ]

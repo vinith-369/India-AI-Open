@@ -1,5 +1,6 @@
 import hmac
 import logging
+import statistics
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -379,6 +380,7 @@ def _compute_metrics_portable(db: Session, cutoff: datetime | None) -> dict:
             pair[1] += 1
 
     avg_minutes = sum(durations_min) / len(durations_min) if durations_min else 0.0
+    median_minutes = statistics.median(durations_min) if durations_min else 0.0
     cod_value_rescued = 0.0
     if rescued_awbs:
         cod_sum = db.query(func.coalesce(func.sum(Shipment.cod_amount), 0)).filter(Shipment.awb.in_(rescued_awbs)).scalar()
@@ -397,6 +399,7 @@ def _compute_metrics_portable(db: Session, cutoff: datetime | None) -> dict:
         "human_takeover_count": human_takeover_count,
         "total_cost": total_cost,
         "avg_minutes": avg_minutes,
+        "median_minutes": median_minutes,
         "cod_value_rescued": cod_value_rescued,
         "rescue_rate_by_reason": rescue_rate_by_reason,
     }
@@ -431,7 +434,13 @@ def get_dashboard_metrics(window: str = "all", db: Session = Depends(get_db)):
                         AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0)
                         FILTER (WHERE resolved_at IS NOT NULL AND created_at IS NOT NULL),
                         0
-                    )::float AS avg_minutes
+                    )::float AS avg_minutes,
+                    COALESCE(
+                        PERCENTILE_CONT(0.5) WITHIN GROUP (
+                            ORDER BY EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0
+                        ) FILTER (WHERE resolved_at IS NOT NULL AND created_at IS NOT NULL),
+                        0
+                    )::float AS median_minutes
                 FROM conversations
                 WHERE (CAST(:cutoff AS timestamptz) IS NULL OR created_at >= CAST(:cutoff AS timestamptz))
             ),
@@ -469,6 +478,7 @@ def get_dashboard_metrics(window: str = "all", db: Session = Depends(get_db)):
                 c.human_takeover_count,
                 c.total_cost,
                 c.avg_minutes,
+                c.median_minutes,
                 cs.cod_value_rescued,
                 COALESCE(
                     (SELECT jsonb_object_agg(
@@ -503,6 +513,7 @@ def get_dashboard_metrics(window: str = "all", db: Session = Depends(get_db)):
         pending_human_review=row["pending_human"],
         opted_out=row["opted_out"],
         avg_time_to_resolve_minutes=round(float(row["avg_minutes"] or 0), 1),
+        median_time_to_resolve_minutes=round(float(row["median_minutes"] or 0), 1),
         cost_per_rescue_inr=round(total_cost / rescued, 2) if rescued else 0.0,
         human_takeover_rate=round((row["human_takeover_count"] / contacted) * 100, 1) if contacted else 0.0,
         cod_value_rescued_inr=round(float(row["cod_value_rescued"] or 0), 2),

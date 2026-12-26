@@ -110,7 +110,7 @@ The implemented pilot enforces the following exact product behaviors (supersedin
 6. **Unconfirmed TMS writes pause AI.** If a TMS write fails and cannot be reconciled via payload-aware `shipment_matches_write()`, the thread moves to `pending_ops` with `ai_enabled=false` so follow-up messages cannot trigger duplicate writes.
 7. **Single reminder & optional escalation.** One localized reminder is sent after the brand's `reminder_minutes` (default `180` min = 3 hours) and logged as `REMINDER_SENT` in `shipment_timeline`. Threads stay open for replies by default (`REMINDER_AUTO_ESCALATE_MINUTES=0`); setting a positive value auto-escalates silent threads to `pending_ops` (`NO_REPLY_ESCALATED`).
 8. **Full per-shipment timeline.** Logs `NDR_CREATED`, `NDR_CREATED_BRAND_PAUSED`, `REMINDER_SENT`, `NO_REPLY_ESCALATED`, `OPS_TAKEOVER`, `OPS_RESUME`, `OPS_REPLY`, `DISCOUNT_REFUSED`, `REFUND_REFUSED`, `BRAND_ACTION_REJECTED`, `DATE_REJECTED`, `PINCODE_REJECTED`, `PINCODE_CHECK_UNAVAILABLE`, `OFF_TOPIC_REDIRECT`, `OFF_TOPIC_ESCALATED`, `OPT_OUT` / `OPT_OUT_TMS_PENDING`, `ESCALATED_ABUSE`, `ESCALATED_AI_RETRY_EXHAUSTED`, `TMS_*`, `TMS_*_PENDING`, and `TMS_*_RECONCILED`.
-9. **Ops console live metrics & controls.** Displays `Contacted / Resolved`, `Avg time to resolve`, `Rescue rate`, `COD value rescued`, `RTO cost avoided`, `AI cost per rescue`, `AI-only resolution`, `Human takeover`, `TMS write success`, and `RTO rate` with toggleable 15s live polling. Quality & Health clearly labels whether `eval_results.json` is an offline baseline or live Gemini run.
+9. **Ops console live metrics & controls.** Displays `Contacted / Resolved`, `Median time to resolve`, `Rescue rate`, `COD value rescued`, `RTO cost avoided`, `AI cost per rescue`, `AI-only resolution`, `Human takeover`, `TMS write success`, and `RTO rate` with toggleable 15s live polling. Quality & Health clearly labels whether `eval_results.json` is an offline baseline or live Gemini run.
 10. **PII & security hardening.** Phone numbers (plain, `+91`, spaced, dashed, dotted, parenthesized), emails, and API/TMS keys are masked before LLM prompts; stored addresses in `pending_payload` and prior confirmation turns are stripped/redacted from LLM prompts; pincodes are redacted in logs; `ENABLE_EVAL_API` defaults to `false`; optional `TMS_WEBHOOK_SECRET` validates `POST /api/webhooks/tms`.
 11. **Eval hook behavior.** `POST /api/eval/conversations` returns only the initial greeting message on replay. `POST /api/eval/conversations/{id}/messages` returns a graceful busy/saved fallback message if all Gemini keys/models are exhausted.
 
@@ -1391,9 +1391,9 @@ Number of NDRs saved via a TMS-confirmed recovery action (a confirmed reattempt 
 
 `Rescue Rate = Rescued NDRs / Eligible NDRs × 100`
 
-### Average Time to Resolve
+### Median Time to Resolve
 
-Average duration between conversation creation and successful resolution.
+Median duration between conversation creation and successful resolution (aligned with the brief's target of under 2 hours median; `avg_time_to_resolve_minutes` is also returned for reference).
 
 ### Rescue Funnel (5 Stages)
 
@@ -1722,7 +1722,7 @@ Returns generated agent messages.
 
 Computed in **one single PostgreSQL CTE query** (`FILTER (WHERE ...)` + `jsonb_object_agg`) returning live metrics directly from Supabase:
 - `total_ndrs`, `contacted`, `resolved`, `rescued`, `rescue_rate`
-- `pending_human_review`, `opted_out`, `avg_time_to_resolve_minutes`
+- `pending_human_review`, `opted_out`, `median_time_to_resolve_minutes`, `avg_time_to_resolve_minutes`
 - `cost_per_rescue_inr`, `human_takeover_rate`, `cod_value_rescued_inr`
 - `rescue_rate_by_reason` (per-reason rescue %)
 - `insights` (DB-agnostic block computed via portable SQLAlchemy ORM in `compute_dashboard_insights()`, directly testable on SQLite while headline KPIs use PostgreSQL-only SQL `FILTER` / `jsonb_object_agg`):

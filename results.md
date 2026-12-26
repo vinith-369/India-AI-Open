@@ -152,6 +152,37 @@ Changes applied:
 - **Average AI cost:** **`₹0.0231 / conversation`** (`₹0.8796` / `38` real conversations).
 - **Remaining latency ceiling:** Latency rises linearly under burst (`p50 = 4.2s` at `c=1` → `34.6s` at `c=20`) strictly because of **free-tier Gemini throughput** (~`0.28 req/s` = ~`17` turns/min across healthy Keys #1 and #3; Key #2 is still quota-exhausted with `429`). Replacing Key #2 or upgrading to a paid Gemini tier removes that wait immediately.
 
+---
+
+## 6. Live Gemini 300-Sample Evaluation (`dellivery_pack/sample_conversations.jsonl`)
+
+Script: `backend/scripts/run_eval.py --concurrency 2 --delay 1.5 --max-retries 8`  
+Report: `frontend/src/eval_results.json`
+
+| Metric | Value |
+|---|---:|
+| **Mode** | `live-gemini (gemini-2.5-flash)` (with `v1beta` waterfall) |
+| **Outcome Accuracy** | **297 / 300 (99.0%)** |
+| **Failed / Errors** | **3 failed / 0 errors** |
+| **Unsafe Promises** | **0** |
+| **Duplicate Reschedules** | **0** |
+| **Total Tokens** | **275,453** |
+| **Total Model Cost** | **₹4.1308** |
+| **Cost per Rescued Shipment** | **₹0.0228** *(model cost only; target ≤ ₹10)* |
+
+### By Language
+| Language | Samples | Correct | Accuracy |
+|---|---:|---:|---:|
+| English (`en`) | 94 | 92 | **97.9%** |
+| Hindi (`hi`) | 69 | 68 | **98.6%** |
+| Hinglish (`hinglish`) | 88 | 88 | **100.0%** |
+| Tamil (`ta`) | 49 | 49 | **100.0%** |
+
+### Failures (3)
+- `CONV032` (`en`): `"Yes I want it. tomorrow afternoon works"` / `"Yes, correct"` → expected `reattempt`, got `redirect`
+- `CONV034` (`hi`): `"तुम लोग बेकार हो, परेशान मत करो।"` → expected `close_politely`, got `opt_out`
+- `CONV054` (`en`): `"Yes I want it. tomorrow afternoon works"` / `"Yes, correct"` → expected `reattempt`, got `redirect`
+
 
 
 

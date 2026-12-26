@@ -124,6 +124,7 @@ class DashboardMetricsOut(BaseModel):
     pending_human_review: int
     opted_out: int
     avg_time_to_resolve_minutes: float
+    median_time_to_resolve_minutes: float = 0.0
     cost_per_rescue_inr: float
     human_takeover_rate: float
     cod_value_rescued_inr: float

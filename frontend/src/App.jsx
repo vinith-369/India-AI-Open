@@ -510,11 +510,11 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">
-                  Avg time to resolve
-                  <InfoTip text="Mean elapsed time from conversation creation to TMS-confirmed resolution. Target median is under 2 hours." />
+                  Median time to resolve
+                  <InfoTip text="Median elapsed time from conversation creation to TMS-confirmed resolution. Target is under 2 hours." />
                 </div>
-                <div className="kpi-value">{formatDurationMinutes(metrics?.avg_time_to_resolve_minutes)}</div>
-                <div className="kpi-sub">Target: under 2h median</div>
+                <div className="kpi-value">{formatDurationMinutes(metrics?.median_time_to_resolve_minutes)}</div>
+                <div className="kpi-sub">Target: under 2h</div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">
@@ -1146,8 +1146,8 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
               <h1 className="page-title">Quality &amp; health: can we trust the agent?</h1>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <span className="source-tag live">Live DB / Redis</span>
-                <span className="source-tag">
-                  G1 Eval snapshot: {evalResults.mode}
+                <span className={`source-tag ${String(evalResults.mode || "").startsWith("live-gemini") ? "live" : ""}`}>
+                  G1 Eval: {evalResults.mode}
                   {!String(evalResults.mode || "").startsWith("live-gemini") ? " (not live Gemini accuracy)" : ""} • {new Date(evalResults.generated_at).toLocaleDateString()}
                 </span>
               </div>
@@ -1157,18 +1157,20 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
               <div className="kpi-card">
                 <div className="kpi-label">
                   Outcome accuracy (G1)
-                  <InfoTip align="left" text="Share of the 300 sample conversations in dellivery_pack/sample_conversations.jsonl matching the gold expected action." />
+                  <InfoTip align="left" text="Share of the 300 sample conversations in dellivery_pack/sample_conversations.jsonl matching the gold expected action using live Gemini." />
                 </div>
                 <div className="kpi-value">{evalResults.accuracy}%</div>
-                <div className="kpi-sub">{evalResults.passed} of {evalResults.total} samples • {evalResults.failed} failed</div>
+                <div className="kpi-sub">{evalResults.passed} of {evalResults.total} samples • {evalResults.failed} failed • {evalResults.errors ?? 0} errors</div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">
                   AI cost per rescue (G1)
-                  <InfoTip text="Live Gemini model cost divided by rescued shipments (excludes WhatsApp/SMS charges)." />
+                  <InfoTip text="Live Gemini model cost divided by rescued shipments (target ≤ ₹10; excludes WhatsApp/SMS charges)." />
                 </div>
-                <div className="kpi-value">₹{metrics?.cost_per_rescue_inr ?? 0}</div>
-                <div className="kpi-sub">Live • ~{metrics?.insights?.avg_tokens_per_conversation ?? 0} tokens / conv</div>
+                <div className="kpi-value">₹{evalResults.cost_per_rescue_inr ?? metrics?.cost_per_rescue_inr ?? 0}</div>
+                <div className="kpi-sub">
+                  Eval: ₹{evalResults.total_cost_inr ?? 0} total ({(evalResults.total_tokens ?? 0).toLocaleString("en-IN")} tokens) • Live DB: ₹{metrics?.cost_per_rescue_inr ?? 0}/rescue
+                </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">
@@ -1264,7 +1266,7 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
                     {showFailures ? "Hide failures" : `View ${evalResults.failed} failures`}
                   </button>
                   <span className="muted">
-                    Snapshot from <code>backend/scripts/run_eval.py</code> (note: 5/6 failures are Hinglish/EN abuse phrasing &amp; 1 mixed STOP).
+                    Live Gemini snapshot from <code>backend/scripts/run_eval.py</code> ({evalResults.passed}/{evalResults.total}, {evalResults.errors ?? 0} errors, {evalResults.unsafe_promises} unsafe promises, model cost only).
                   </span>
                 </div>
                 {showFailures && evalResults.failures.length > 0 && (
