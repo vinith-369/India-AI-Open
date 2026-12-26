@@ -473,3 +473,37 @@ def test_eval_api_flag_replay_and_webhook_secret():
             assert ok.json()["created"] is True
     finally:
         db.close()
+
+
+def test_customer_wants_delivery_with_slot_resolves_reattempt():
+    _reset_db()
+    db = SessionLocal()
+    try:
+        conv = _make_conv(db, "AWB-CONV032", "CUSTOMER_NOT_REACHABLE", "en")
+        orch = WorkflowOrchestrator(
+            ai_service=StubAI(
+                [
+                    AIAnalysisResult(
+                        intent="CUSTOMER_WANTS_DELIVERY",
+                        language="en",
+                        extracted_fields=ExtractedFields(day_offset=1, slot="afternoon"),
+                        customer_confirmation=False,
+                    ),
+                    AIAnalysisResult(
+                        intent="DELIVERY_SLOT_CONFIRMATION",
+                        language="en",
+                        customer_confirmation=True,
+                    ),
+                ]
+            )
+        )
+        r1 = asyncio.run(orch.process_customer_message(db, conv, "Yes I want it. tomorrow afternoon works"))
+        assert "afternoon" in r1["reply"].lower()
+        assert conv.workflow_state["pending_confirmation"] is True
+        assert conv.workflow_state["pending_action"] == "reattempt"
+
+        r2 = asyncio.run(orch.process_customer_message(db, conv, "Yes, correct"))
+        assert r2["outcome"] == "reattempt"
+        assert conv.status == "resolved"
+    finally:
+        db.close()

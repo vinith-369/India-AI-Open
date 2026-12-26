@@ -420,7 +420,7 @@ class WorkflowOrchestrator:
             return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
 
         # 7. Slot extraction (reattempt) — NEVER fabricate missing slot
-        if analysis.intent == "DELIVERY_SLOT_REQUEST":
+        if analysis.intent in {"DELIVERY_SLOT_REQUEST", "CUSTOMER_WANTS_DELIVERY"}:
             if allowed_actions is not None and "reattempt" not in allowed_actions:
                 return _reject_disabled_action("reattempt")
             state["off_topic_count"] = 0

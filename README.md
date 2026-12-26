@@ -39,6 +39,16 @@ Enabled by setting `ENABLE_EVAL_API=true`:
 - `POST /api/eval/conversations` with `{"awb", "tms_api_key"}` → fetches the NDR from the TMS sandbox and returns `{"conversation_id", "messages": [{"text"}]}` (initial greeting only on replay).
 - `POST /api/eval/conversations/{id}/messages` with `{"text"}` → processes one customer turn (including any TMS write-back) and returns `{"messages": [{"text"}]}` (graceful fallback message if Gemini quota is exhausted).
 
+> **Deployment Warning (Check Before Evaluation):**
+> Make sure your Render environment has `ENABLE_EVAL_API=true` **and** at least 2–3 healthy `GEMINI_API_KEY1..3` values. Free-tier Gemini keys cap throughput at `~0.28 req/s` (`p50 = 34.6s` at `c = 20` concurrent requests in our benchmark; see [results.md](results.md)). If a key hits `429` or all keys exhaust quota, `/api/eval/conversations/{id}/messages` returns the safe fallback reply (*"temporarily busy due to high demand"*) instead of crashing — verify with the smoke test below before handing off your URL.
+
+```bash
+# Smoke-test your live deployed eval hooks & Gemini key health
+cd backend && python scripts/smoke_test_eval_hooks.py \
+  --base-url https://your-backend.onrender.com \
+  --tms-api-key tms_your_sandbox_key
+```
+
 ## Local Setup
 
 ### Backend
@@ -80,4 +90,5 @@ cd backend && python scripts/run_eval.py --limit 50
 - The snapshot bundled in `frontend/src/eval_results.json` is a **live Gemini (`gemini-2.5-flash` waterfall) evaluation over all 300 samples**: **297/300 (99.0%)**, `0` errors, `0` unsafe promises, `275,453` tokens, **`₹4.1308` total (`₹0.0228` per rescued shipment, model cost only)**.
 - Outbound voice calling for non-responders is not implemented in this 5-day pilot.
 - Live cost-per-rescue tracks Gemini model tokens only (excludes WhatsApp Business API session charges and courier re-attempt costs).
+- **Gemini free-tier throughput ceiling:** Under burst load (`c = 20` concurrent turns), free-tier Gemini keys hit `p50 = 34.6s` (`~0.28 req/s` total; see [results.md](results.md)). Replace any `429`-exhausted key (e.g. `GEMINI_API_KEY2`) or upgrade to a paid tier before running high-concurrency automated evaluations.
 - `REMINDER_AUTO_ESCALATE_MINUTES` defaults to `0` (keeps reminded threads open for customer replies per `docs/discovery.md`); set a positive value (e.g. `180`) to auto-escalate silent threads to `pending_ops`.
