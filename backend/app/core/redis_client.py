@@ -8,9 +8,11 @@ logger = logging.getLogger("ndr_rescue.redis")
 
 METRICS_CACHE_KEY = "ndr:dashboard:metrics"
 METRICS_TTL_SECONDS = 300
+AI_RETRY_QUEUE_KEY = "ndr:ai:retry_queue"
 
 _redis_client = None
 _local_cache: dict[str, Any] = {}
+_local_retry_queue: list[dict[str, Any]] = []
 
 
 def get_redis():
@@ -64,3 +66,33 @@ def invalidate_metrics_cache() -> None:
             redis.delete(METRICS_CACHE_KEY)
         except Exception as exc:
             logger.warning("[REDIS] DEL metrics failed: %s", exc)
+
+
+def enqueue_ai_retry(conversation_id: str, message_text: str, attempt: int = 1) -> None:
+    """Push a failed AI turn onto the Redis retry queue (falls back to memory if Redis is down)."""
+    job = {"conversation_id": conversation_id, "message_text": message_text, "attempt": attempt}
+    redis = get_redis()
+    if redis is not None:
+        try:
+            redis.rpush(AI_RETRY_QUEUE_KEY, json.dumps(job))
+            logger.info("[REDIS] Enqueued AI retry conv=%s attempt=%d", conversation_id, attempt)
+            return
+        except Exception as exc:
+            logger.warning("[REDIS] RPUSH retry failed, using local queue: %s", exc)
+    _local_retry_queue.append(job)
+
+
+def dequeue_ai_retry() -> dict[str, Any] | None:
+    """Pop the oldest failed AI retry job from Redis (or local fallback queue)."""
+    redis = get_redis()
+    if redis is not None:
+        try:
+            raw = redis.lpop(AI_RETRY_QUEUE_KEY)
+            if raw:
+                return json.loads(raw) if isinstance(raw, str) else raw
+            return None
+        except Exception as exc:
+            logger.warning("[REDIS] LPOP retry failed: %s", exc)
+    if _local_retry_queue:
+        return _local_retry_queue.pop(0)
+    return None

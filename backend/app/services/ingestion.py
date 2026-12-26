@@ -159,26 +159,73 @@ def upsert_ndr_event(db: Session, item: dict[str, Any], tms_api_key: str = "") -
     return True
 
 
-async def poll_open_ndrs(db: Session, start_page: int = 1, max_pages: int | None = None) -> dict[str, int]:
-    """Poll open NDRs from TMS starting at start_page until next_page is null."""
+async def poll_open_ndrs(
+    db: Session,
+    start_page: int = 1,
+    max_pages: int | None = None,
+    incremental: bool = False,
+) -> dict[str, int]:
+    """Poll open NDRs from TMS.
+
+    - incremental=False: full scan from start_page until next_page is null.
+    - incremental=True (background scheduler): reads page 1 for total count, then jumps
+      directly to the LAST page (and previous page if needed) so newly created NDRs
+      appended at the end are always picked up in 1–2 API calls without getting stuck on page 1.
+    """
+    import math
+
     tms = TMSClient()
     created = 0
     seen = 0
     pages_fetched = 0
-    page = start_page
 
-    logger.info("[SYNC] Starting TMS NDR sync from page=%d until next_page is null", start_page)
-    while max_pages is None or pages_fetched < max_pages:
-        resp = await tms.list_ndr(status="open", page=page, per_page=50)
-        batch = resp.get("data", [])
-        pages_fetched += 1
+    def _ingest_batch(batch: list[dict[str, Any]]) -> int:
+        nonlocal seen, created
         page_created = 0
         for item in batch:
             seen += 1
             if upsert_ndr_event(db, item, tms_api_key=tms.api_key):
                 created += 1
                 page_created += 1
-        logger.info("[SYNC] Page %d fetched (%d items, %d new, next_page=%s)", page, len(batch), page_created, resp.get("next_page"))
+        return page_created
+
+    if incremental:
+        logger.info("[SYNC] Starting incremental TMS NDR sync (checking tail pages)")
+        first = await tms.list_ndr(status="open", page=1, per_page=50)
+        pages_fetched += 1
+        total = int(first.get("total") or 0)
+        per_page = int(first.get("per_page") or 50)
+        last_page = max(1, math.ceil(total / per_page))
+
+        first_created = _ingest_batch(first.get("data", []))
+        logger.info("[SYNC] Page 1 checked (total=%d, last_page=%d, new=%d)", total, last_page, first_created)
+
+        if last_page > 1:
+            tail = await tms.list_ndr(status="open", page=last_page, per_page=per_page)
+            pages_fetched += 1
+            tail_created = _ingest_batch(tail.get("data", []))
+            logger.info("[SYNC] Tail page %d checked (%d items, %d new)", last_page, len(tail.get("data", [])), tail_created)
+            # If the entire last page was new, also step back one page to avoid missing any spillover
+            if tail_created > 0 and tail_created == len(tail.get("data", [])) and last_page - 1 > 1:
+                prev = await tms.list_ndr(status="open", page=last_page - 1, per_page=per_page)
+                pages_fetched += 1
+                prev_created = _ingest_batch(prev.get("data", []))
+                logger.info("[SYNC] Previous tail page %d checked (%d items, %d new)", last_page - 1, len(prev.get("data", [])), prev_created)
+
+        logger.info("[SYNC] Incremental finished: pages=%d seen=%d created=%d", pages_fetched, seen, created)
+        return {"pages_fetched": pages_fetched, "total_seen": seen, "new_ndr_events": created}
+
+    page = start_page
+    logger.info("[SYNC] Starting full TMS NDR sync from page=%d until next_page is null", start_page)
+    while max_pages is None or pages_fetched < max_pages:
+        resp = await tms.list_ndr(status="open", page=page, per_page=50)
+        batch = resp.get("data", [])
+        pages_fetched += 1
+        page_created = _ingest_batch(batch)
+        logger.info(
+            "[SYNC] Page %d fetched (%d items, %d new, next_page=%s)",
+            page, len(batch), page_created, resp.get("next_page"),
+        )
         if resp.get("next_page") is None:
             break
         page = resp["next_page"]

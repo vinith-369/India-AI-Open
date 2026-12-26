@@ -132,20 +132,57 @@ export default function App() {
   async function sendMessage(e, asCustomer = false) {
     e.preventDefault();
     if (!selected || !draft.trim()) return;
+    const text = draft.trim();
+    const convId = selected.conversation_id;
+    const awb = selected.awb;
+    const tempId = `temp-${Date.now()}`;
+    const optimisticMsg = {
+      message_id: tempId,
+      sender: asCustomer ? "customer" : "ops",
+      message_text: text,
+      language: selected.language,
+      created_at: new Date().toISOString(),
+    };
+
+    // Show the message immediately in the UI (before Gemini/TMS/refresh finish)
+    setDraft("");
+    setError("");
+    setSelected((prev) =>
+      prev && prev.conversation_id === convId
+        ? { ...prev, messages: [...(prev.messages || []), optimisticMsg] }
+        : prev
+    );
+
     try {
-      setError("");
       const url = asCustomer
-        ? `/api/customer/conversations/${selected.conversation_id}/messages`
-        : `/api/ops/conversations/${selected.conversation_id}/reply`;
+        ? `/api/customer/conversations/${convId}/messages`
+        : `/api/ops/conversations/${convId}/reply`;
       await apiFetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: draft }),
+        body: JSON.stringify({ message: text }),
       });
-      setDraft("");
-      await refresh();
+
+      // Refresh only the selected thread + timeline immediately (don't wait for all 200 convs)
+      const [fullConv, tl] = await Promise.all([
+        apiFetch(`/api/ops/conversations/${convId}`),
+        apiFetch(`/api/ops/shipments/${awb}/timeline`),
+      ]);
+      setSelected((prev) => (prev && prev.conversation_id === convId ? fullConv : prev));
+      setConversations((prev) =>
+        prev.map((c) => (c.conversation_id === convId ? fullConv : c))
+      );
+      setTimeline(tl);
+
+      // Update dashboard metrics in the background without blocking chat
+      apiFetch("/api/ops/dashboard/metrics").then(setMetrics).catch(() => {});
     } catch (err) {
       setError(err.message);
+      setSelected((prev) =>
+        prev && prev.conversation_id === convId
+          ? { ...prev, messages: (prev.messages || []).filter((m) => m.message_id !== tempId) }
+          : prev
+      );
     }
   }
 

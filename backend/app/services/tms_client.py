@@ -135,3 +135,6 @@ class TMSClient:
         return await self._request(
             "POST", f"/v1/shipments/{awb}/opt-out", json_body={}, idempotency_key=idempotency_key
         )
+
+    async def register_webhook(self, url: str) -> dict[str, Any]:
+        return await self._request("POST", "/v1/webhooks", json_body={"url": url})

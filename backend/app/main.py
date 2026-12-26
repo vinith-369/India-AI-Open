@@ -46,6 +46,12 @@ orchestrator = WorkflowOrchestrator()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    if settings.public_webhook_url and settings.tms_api_key:
+        try:
+            await TMSClient().register_webhook(settings.public_webhook_url)
+            logger.info("[WEBHOOK] Registered TMS webhook at %s", settings.public_webhook_url)
+        except Exception as exc:
+            logger.warning("[WEBHOOK] Failed to register TMS webhook: %s", exc)
     if settings.enable_scheduler:
         start_scheduler()
     yield

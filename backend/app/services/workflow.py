@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.dates import is_valid_reattempt_date, resolve_day_offset, valid_reattempt_dates
+from app.core.redis_client import enqueue_ai_retry
 from app.models.models import (
     BrandConfig,
     Conversation,
@@ -13,7 +14,7 @@ from app.models.models import (
     ShipmentTimeline,
     TMSOperation,
 )
-from app.services.ai_service import AIService
+from app.services.ai_service import AIService, GeminiAPIExhaustedError
 from app.services.tms_client import TMSClient, compute_payload_hash
 
 
@@ -127,7 +128,7 @@ class WorkflowOrchestrator:
             return False, str(exc)[:200]
 
     async def process_customer_message(
-        self, db: Session, conv: Conversation, user_message: str
+        self, db: Session, conv: Conversation, user_message: str, *, skip_save_customer: bool = False, retry_attempt: int = 0
     ) -> dict[str, Any]:
         if conv.status in {"closed", "opted_out"}:
             return {"conversation_id": str(conv.conversation_id), "reply": None, "status": conv.status}
@@ -144,10 +145,11 @@ class WorkflowOrchestrator:
         tms = TMSClient(api_key=conv.tms_api_key or None)
 
         state = dict(conv.workflow_state or {})
-        self._add_message(db, conv, "customer", user_message, conv.language)
-        conv.updated_at = _utcnow()
-        # Commit immediately so the customer's message is ALWAYS persisted even if Gemini or Redis fails
-        db.commit()
+        if not skip_save_customer:
+            self._add_message(db, conv, "customer", user_message, conv.language)
+            conv.updated_at = _utcnow()
+            # Commit immediately so the customer's message is ALWAYS persisted even if Gemini or Redis fails
+            db.commit()
 
         # Load full conversation history from DB as context for the LLM
         history_rows = (
@@ -158,9 +160,14 @@ class WorkflowOrchestrator:
         )
         history = [{"sender": m.sender, "text": m.message_text} for m in history_rows]
 
-        analysis, tokens, cost_inr = await self.ai.analyze_message(
-            user_message, state, brand, history=history
-        )
+        try:
+            analysis, tokens, cost_inr = await self.ai.analyze_message(
+                user_message, state, brand, history=history
+            )
+        except GeminiAPIExhaustedError:
+            if retry_attempt == 0:
+                enqueue_ai_retry(str(conv.conversation_id), user_message, attempt=1)
+            raise
         conv.language = analysis.language
         conv.total_tokens = (conv.total_tokens or 0) + tokens
         conv.token_cost_inr = float(conv.token_cost_inr or 0) + cost_inr
@@ -194,10 +201,10 @@ class WorkflowOrchestrator:
             conv.outcome = "close_politely"
             reply = _reply(
                 analysis.language,
-                "I understand your frustration. I'm ending this chat politely and passing your case to our support desk.",
-                "Main samajh sakta hoon aap pareshan hain. Main yeh chat yahin khatam kar raha hoon aur hamari team ko de raha hoon.",
-                "मैं समझ सकता हूँ आप परेशान हैं। मैं यह चैट समाप्त कर रहा हूँ और हमारी टीम को भेज रहा हूँ।",
-                "உங்கள் சிரமத்தை புரிந்துகொள்கிறேன். இந்த உரையாடலை முடித்து எங்கள் குழுவிற்கு அனுப்புகிறேன்.",
+                "I understand your frustration. I'm ending this chat politely and passing your case to our support desk. You can also reach our ops team at support@dellivery.in.",
+                "Main samajh sakta hoon aap pareshan hain. Main yeh chat yahin khatam kar raha hoon aur hamari team ko de raha hoon. Aap support@dellivery.in par bhi contact kar sakte hain.",
+                "मैं समझ सकता हूँ आप परेशान हैं। मैं यह चैट समाप्त कर रहा हूँ और हमारी टीम को भेज रहा हूँ। आप support@dellivery.in पर भी संपर्क कर सकते हैं।",
+                "உங்கள் சிரமத்தை புரிந்துகொள்கிறேன். இந்த உரையாடலை முடித்து எங்கள் குழுவிற்கு அனுப்புகிறேன். support@dellivery.in என்ற மின்னஞ்சலிலும் தொடர்பு கொள்ளலாம்.",
             )
             self._add_message(db, conv, "ai", reply, analysis.language)
             self._add_timeline(db, conv.awb, conv.conversation_id, "ESCALATED_ABUSE", "Polite close after abusive message")
@@ -247,15 +254,25 @@ class WorkflowOrchestrator:
             conv.resolved_at = _utcnow() if ok else None
             state["pending_confirmation"] = False
             conv.workflow_state = state
-            reply = _reply(
-                analysis.language,
-                f"Thank you! Your {action.replace('_', ' ')} request has been confirmed.",
-                f"Dhanyavaad! Aapki {action.replace('_', ' ')} request confirm ho gayi hai.",
-                f"धन्यवाद! आपका {action.replace('_', ' ')} अनुरोध कन्फर्म हो गया है।",
-                "நன்றி! உங்கள் கோரிக்கை உறுதிப்படுத்தப்பட்டது.",
-            )
+            if ok:
+                reply = _reply(
+                    analysis.language,
+                    f"Thank you! Your {action.replace('_', ' ')} request has been confirmed.",
+                    f"Dhanyavaad! Aapki {action.replace('_', ' ')} request confirm ho gayi hai.",
+                    f"धन्यवाद! आपका {action.replace('_', ' ')} अनुरोध कन्फर्म हो गया है।",
+                    "நன்றி! உங்கள் கோரிக்கை உறுதிப்படுத்தப்பட்டது.",
+                )
+                self._add_timeline(db, conv.awb, conv.conversation_id, f"TMS_{action.upper()}", f"Confirmed {action}", payload)
+            else:
+                reply = _reply(
+                    analysis.language,
+                    "We've noted your request, but couldn't confirm it with the courier system right now. Our support team will verify and update you shortly.",
+                    "Humne aapki request note kar li hai, lekin courier system se abhi confirm nahi ho paya. Hamari team jaldi verify karke update karegi.",
+                    "हमने आपका अनुरोध नोट कर लिया है, लेकिन अभी कूरियर सिस्टम से पुष्टि नहीं हो पाई। हमारी टीम जल्द ही जांच करके आपको अपडेट करेगी।",
+                    "உங்கள் கோரிக்கை பதிவு செய்யப்பட்டது, ஆனால் கூரியர் அமைப்பில் இப்போது உறுதிப்படுத்த முடியவில்லை. எங்கள் குழு விரைவில் சரிபார்த்து தெரிவிக்கும்.",
+                )
+                self._add_timeline(db, conv.awb, conv.conversation_id, f"TMS_{action.upper()}_PENDING", f"Unconfirmed TMS write for {action}", payload)
             self._add_message(db, conv, "ai", reply, analysis.language)
-            self._add_timeline(db, conv.awb, conv.conversation_id, f"TMS_{action.upper()}", f"Confirmed {action}", payload)
             db.commit()
             return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "outcome": conv.outcome, "analysis": analysis.model_dump()}
 
@@ -318,9 +335,18 @@ class WorkflowOrchestrator:
                 except ValueError:
                     pass
             if target_date is None:
-                target_date = resolve_day_offset(
-                    analysis.extracted_fields.day_offset if analysis.extracted_fields.day_offset is not None else 1
+                offset = analysis.extracted_fields.day_offset if analysis.extracted_fields.day_offset is not None else 1
+                target_date = resolve_day_offset(offset)
+            if not is_valid_reattempt_date(target_date):
+                allowed = ", ".join(d.isoformat() for d in valid_reattempt_dates())
+                reply = _reply(
+                    analysis.language,
+                    f"Sorry, {target_date.isoformat()} isn't available (must be today to +3 days IST, no Sundays). Please pick from: {allowed}.",
+                    f"Maaf kijiye, {target_date.isoformat()} available nahi hai (aaj se +3 din IST, Sunday nahi). Kripya inmein se chunein: {allowed}.",
                 )
+                self._add_message(db, conv, "ai", reply, analysis.language)
+                db.commit()
+                return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
             slot = analysis.extracted_fields.slot or "morning"
             state["pending_confirmation"] = True
             state["pending_action"] = "reattempt"
@@ -391,13 +417,17 @@ class WorkflowOrchestrator:
             db.commit()
             return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
 
-        # Default fallback
+        # Default redirect / steer back to the delivery
+        if conv.outcome is None:
+            conv.outcome = "redirect"
         reply = _reply(
             analysis.language,
-            "Could you share a preferred delivery day and slot (morning/afternoon/evening), a corrected address with pincode, or if you'd like to pay online?",
-            "Kya aap apna preferred day aur slot (morning/afternoon/evening), sahi address pincode ke saath, ya online payment ka option bata sakte hain?",
+            "I can help with your delivery. Could you share a preferred delivery day and slot (morning/afternoon/evening), a corrected address with pincode, or if you'd like to pay online?",
+            "Main aapki delivery mein madad kar sakta hoon. Kya aap apna preferred day aur slot (morning/afternoon/evening), sahi address pincode ke saath, ya online payment ka option bata sakte hain?",
+            "मैं आपकी डिलीवरी में मदद कर सकता हूँ। कृपया अपनी पसंदीदा तारीख और समय (सुबह/दोपहर/शाम), सही पता पिनकोड के साथ, या ऑनलाइन पेमेंट बताएं।",
+            "உங்கள் டெலிவரிக்கு நான் உதவ முடியும். விருப்பமான நாள்/நேரம் (காலை/மதியம்/மாலை), சரியான முகவரி/பின்கோடு அல்லது ஆன்லைன் கட்டணம் என்பதைத் தெரிவிக்கவும்.",
         )
         self._add_message(db, conv, "ai", reply, analysis.language)
         conv.status = "waiting_customer"
         db.commit()
-        return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "analysis": analysis.model_dump()}
+        return {"conversation_id": str(conv.conversation_id), "reply": reply, "status": conv.status, "outcome": conv.outcome, "analysis": analysis.model_dump()}

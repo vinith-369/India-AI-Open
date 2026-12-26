@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     poll_interval_seconds: int = 120
     enable_scheduler: bool = False
     enable_eval_api: bool = True
+    public_webhook_url: str = ""
 
     @property
     def gemini_key_list(self) -> list[str]:
