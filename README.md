@@ -23,14 +23,29 @@ Key design docs:
 - [architecture.md](architecture.md) — technical architecture and reliability design
 - [results.md](results.md) — benchmark logs and honest limitations
 
-## Features
+## Feature Status
 
-- **M2 Reliable TMS client:** shared per-API-key sliding-window rate limiter (`28/60s`), pooled `httpx.AsyncClient`, safe `Retry-After` parsing (seconds + HTTP-date), exponential backoff with jitter, full pagination + tail-page incremental sync, persisted `Idempotency-Key` before every write, and payload-aware lost-response reconciliation.
-- **M3 Multilingual workflow agent:** all 5 NDR workflows (`CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`) with explicit confirmation before writes, IST date validation (today..+3d, no Sunday), partial address/slot accumulation across turns (never invents `"morning"` or `"Near landmark"`), `CUSTOMER_REFUSAL` → RTO confirmation, 1 localized reminder (default 3h, configurable per brand), polite close on abuse, and native Hindi/Tamil script replies.
-- **M4 Write-back & full timeline:** `reattempt`, `address_update`, `prepaid`, `rto`, `opt_out` write-backs plus per-shipment audit timeline covering NDR ingestion, reminders, ops takeover/resume/reply, policy refusals, pincode/date rejections, brand action gates, and TMS confirmations/reconciliations.
-- **M5 Ops console:** live auto-refresh (15s toggle), filters, 3-column conversation view, human takeover/resume, STOP lock, brand settings editor (G2), Quality & Health dashboard (G1), and metrics (`contacted`, `resolved`, `rescued %`, `median time to resolve`, `cost per rescue`, `RTO cost avoided`).
-- **M6 Safety & legal compliance:** phone (all formats), email, API/TMS key masking; stored addresses stripped from LLM `workflow_state` and prior turns; fixed discount/refund/free-delivery refusals; `STOP` blocks both AI *and* manual ops replies (`400`) and persists opt-out locally even during TMS failures; optional `TMS_WEBHOOK_SECRET` verification; `ENABLE_EVAL_API` defaults to `false`.
-- **G1/G2 & Bonus:** per-brand runtime config (`tone`, `greeting`, `supported_languages`, `reminder_minutes`, `allowed_actions`, `active`), fail-closed pincode serviceability check, and native Hindi/Tamil script replies.
+| Requirement | Status | Notes |
+|---|---|---|
+| **M1** Discovery note (`docs/discovery.md`) | Done | Users, today's process, 4-week targets, scope/non-scope, risks, week-1 plan |
+| **M2** Reliable TMS client | Done | Shared `28/60s` limiter, pooled `httpx.AsyncClient`, safe `Retry-After`, backoff+jitter, full + tail-page pagination, persisted `Idempotency-Key`, payload-aware reconciliation |
+| **M3** Multilingual conversation agent | Done | All 5 NDR workflows, EN/Hinglish/HI/TA script replies, explicit confirmation, IST date validation, partial slot/address accumulation, 1 localized reminder (default 3h), abuse close |
+| **M4** Write-back & timeline | Done | `reattempt`, `address_update`, `prepaid`, `rto`, `opt_out` + full per-shipment `shipment_timeline` |
+| **M5** Ops console | Done | Live polling (15s toggle), filters, 3-column conversation view, takeover/resume, STOP lock, metrics (`contacted`, `resolved`, `rescued %`, `median time to resolve`, `cost per rescue`, `RTO cost avoided`) |
+| **M6** Safety | Done | Phone/email/key masking, stored addresses stripped from LLM prompts, pincodes redacted in logs, fixed discount/refund refusals, `STOP` blocks AI & manual ops replies (`400`) |
+| **G1** Eval harness & ₹/rescue | Done | 300-sample live Gemini eval (`297/300 = 99.0%`, `0` errors, `₹0.0228/rescue` model cost only) |
+| **G2** Per-brand config | Done | Tone, greeting template, supported languages, reminder delay, allowed actions, active toggle (enforced at runtime) |
+| **Bonus:** Pincode serviceability check | Done | Fail-closed `GET /v1/pincodes/{pincode}` check (`PINCODE_CHECK_UNAVAILABLE` escalates to ops) |
+| **Bonus:** Hindi / Tamil script replies | Done | Native Devanagari & Tamil script replies across all workflows |
+| **Bonus:** Outbound voice call | Not implemented | Deferred beyond the 5-day pilot (listed as future scope) |
+
+## Test Logins & Access
+
+No staff login or RBAC is included in this 5-day pilot (explicitly out of scope in [docs/discovery.md](docs/discovery.md)):
+
+- **Ops Console & Customer Chat Simulator:** Open the frontend URL directly (no username/password required).
+- **Automated Eval Hooks:** No login needed; pass `{"awb", "tms_api_key"}` to `POST /api/eval/conversations` with `ENABLE_EVAL_API=true` on the backend.
+- **TMS Webhook (optional):** Verified via constant-time `X-Webhook-Secret` header when `TMS_WEBHOOK_SECRET` is configured.
 
 ## Automated Eval Hooks
 
@@ -84,6 +99,12 @@ cd backend && python scripts/run_eval.py --limit 50
 
 - **Backend (Render):** configured via [render.yaml](render.yaml). Set `DATABASE_URL`, `TMS_API_KEY`, `GEMINI_API_KEY1..3`, `TMS_WEBHOOK_SECRET`, `CORS_ORIGINS`, `PUBLIC_WEBHOOK_URL`, and `ENABLE_EVAL_API=true`.
 - **Frontend (Vercel):** configured via [frontend/vercel.json](frontend/vercel.json). Set `VITE_API_BASE_URL` to your Render backend URL.
+
+## AI Usage Log
+
+- **Runtime AI (Product):** Google Gemini (`gemini-2.5-flash` via `v1beta` multi-key waterfall) is used **only** as a PII-masked structured NLU parser (`AIAnalysisResult` JSON: intent, language, extracted fields, confirmation boolean). It has no tool access and never calls the TMS or writes refunds/discounts.
+- **Build-Time AI Assistance:** AI coding assistants were used during the 5-day build for boilerplate scaffolding, FastAPI/React refactors, writing unit/eval test cases, debugging pooler/rate-limit bottlenecks, and drafting/syncing documentation (`PRD.md`, `architecture.md`, `docs/discovery.md`, `README.md`).
+- **Verification:** All state-machine guardrails, PII redaction, idempotency, date/pincode rules, and eval hook contracts were verified deterministically with `pytest` (`319 passed`), the 300-sample live Gemini evaluation (`297/300`, `0` unsafe promises), and load/sync benchmarks in [results.md](results.md).
 
 ## Honest Notes & Known Limitations
 

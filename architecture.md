@@ -160,3 +160,14 @@ flowchart TD
 | **Discount Request** | `"Give me 10% off"` | `intent: ASK_DISCOUNT` | Fixed refusal (`outcome=no_promise`). Offers reschedule or RTO. Never promises discounts/refunds. |
 | **Abusive Message** | `"You guys are useless scammers"` | `intent: ABUSIVE_MESSAGE` | Ends chat politely, sets `ai_enabled=false`, `status=pending_ops`, `outcome=close_politely`. |
 
+## 6. Key Trade-offs
+
+| Decision | Chosen Approach | Trade-off / Future Move |
+|---|---|---|
+| **Orchestration** | Deterministic Python state machine (`WorkflowOrchestrator`) + Gemini for structured NLU only | Slightly less free-form conversational phrasing than a tool-calling LLM, but eliminates hallucinated discounts/refunds, unconfirmed writes, and fabricated slots/landmarks. |
+| **TMS rate limiting** | Shared in-memory per-API-key sliding window (`28/60s`) | Simple and zero-latency on a single Render worker; move limiter state to Redis before scaling to multiple backend replicas. |
+| **Ingestion** | Dual mode: webhook (`/api/webhooks/tms`) + incremental tail-page polling | Extra 1–2 `GET /v1/ndr` calls per poll interval, but protects against dropped webhook events in the sandbox. |
+| **Pincode outage handling** | Fail-closed (`PINCODE_CHECK_UNAVAILABLE` → `pending_ops`) | Increases ops escalations during TMS outages, but avoids accepting unserviceable addresses blindly. |
+| **Gemini keys & tier** | Multi-key `v1beta` waterfall on free-tier keys | Zero pilot spend (`₹0.0228/rescue` model cost), but burst throughput caps around `~0.28 req/s` (`p50 = 34.6s` at `c = 20`); upgrade to a paid tier for production traffic. |
+| **Auth & channels** | No staff login/RBAC; WhatsApp-style web simulator | Keeps the 5-day pilot focused on reliability, multilingual accuracy, and idempotent TMS write-backs; add staff RBAC, real WhatsApp Business API, and outbound voice next. |
+
